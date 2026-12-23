@@ -1,4 +1,4 @@
-# valk-3d-game
+# valk-arena-shooter
 
 A fast 1v1 arena shooter in the style of the classic arena games, written in [Valk](https://valk-lang.dev) on top of SDL3's GPU API. One arena, three weapons, one opponent that plays by the same rules as you.
 

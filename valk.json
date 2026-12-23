@@ -1,5 +1,5 @@
 {
-    "name": "valk-3d-game",
+    "name": "valk-arena-shooter",
     "src": "src",
     "use": "0.12.0",
     "require": {
