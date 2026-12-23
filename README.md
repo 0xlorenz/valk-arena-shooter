@@ -60,3 +60,7 @@ make lint
 - Textures and prop models: [Poly Haven](https://polyhaven.com), CC0
 - Sounds: layered from CC0 recordings, listed in [recordings.txt](tools/art/recordings.txt)
 - HUD font: [Oxanium](https://github.com/sevmeyer/oxanium), [SIL Open Font License](tools/art/fonts/OFL.txt)
+
+## License
+
+[MIT](LICENSE). The third-party material listed under Credits keeps its own license.
