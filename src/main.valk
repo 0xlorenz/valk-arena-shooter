@@ -1,0 +1,176 @@
+// VALK ARENA // DM-Aether: UT3-style arena shooter on SDL3 GPU.
+
+use sdl
+use math
+use gfx
+use world
+use game
+use audio
+
+fn main(args: Array[String]) {
+    let shot = Shot.from_args(args)
+    sdl.init(sdl.INIT_VIDEO | sdl.INIT_AUDIO) ! {
+        println("SDL init failed: " + E.message)
+        return
+    }
+    defer sdl.quit()
+
+    let win = sdl.Window.create(
+        "VALK ARENA // DM-Aether (SDL_GPU PBR)",
+        1600,
+        900,
+        sdl.WINDOW_RESIZABLE | sdl.WINDOW_HIGH_PIXEL_DENSITY
+    ) ! {
+        println("Window creation failed: " + E.message)
+        return
+    }
+    defer win.destroy()
+
+    let pw, ph = win.size_in_pixels()
+    let renderer = gfx.Renderer.create(win, pw.to(u32), ph.to(u32)) ! {
+        println("SDL_GPU Renderer init failed: " + E.message)
+        return
+    }
+    defer renderer.destroy()
+
+    println("GPU Driver: " + renderer.dev.driver_name() + " | Resolution: %{pw}x%{ph}")
+    println("Controls: WASD move | Double-tap WASD dodge | Space jump | 1/2/3 or Wheel weapons | LMB/RMB fire | F11 fullscreen | ESC release mouse")
+
+    let arena = world.ArenaAssets.build(renderer) ! {
+        println("Failed to build arena assets: " + E.message)
+        return
+    }
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+
+    let sim = game.Game.create()
+    sim.nav = game.Nav.build(arena.bvh, arena.jump_pads)
+    let scene = gfx.FrameScene { hud_rects: renderer.hud_rects }
+
+    let mouse_captured = true
+    if !isset(shot) : win.set_relative_mouse_mode(true)
+    let fullscreen = false
+
+    // Double-tap dodge timers for W/S/A/D
+    let last_tap_ns: [u64 x 4] = { 0... }
+    let tap_window_ns: u64 = 240_000_000
+
+    let prev_ns = sdl.get_ticks_ns()
+    let start_ns = prev_ns
+    let fps_accum: f32 = 0.0
+    let fps_frames: int = 0
+    let running = true
+    let ev = sdl.Event {}
+
+    while running {
+        let now_ns = sdl.get_ticks_ns()
+        let dt = (now_ns - prev_ns).to(f32) / 1_000_000_000.0
+        prev_ns = now_ns
+
+        let input = game.InputState {}
+
+        while sdl.poll_event_into(&ev) {
+            let et = ev.type
+            if et == sdl.EVENT_QUIT {
+                running = false
+            } else if et == sdl.EVENT_WINDOW_PIXEL_SIZE_CHANGED {
+                let nw, nh = win.size_in_pixels()
+                renderer.resize(nw.to(u32), nh.to(u32)) _
+            } else if et == sdl.EVENT_KEY_DOWN {
+                let ke = ev.key()
+                if !ke.repeat {
+                    if ke.scancode == sdl.SCANCODE_ESCAPE {
+                        if mouse_captured {
+                            mouse_captured = false
+                            win.set_relative_mouse_mode(false)
+                        } else {
+                            running = false
+                        }
+                    } else if ke.scancode == sdl.SCANCODE_F11 {
+                        fullscreen = !fullscreen
+                        win.set_fullscreen(fullscreen)
+                    } else if ke.scancode == sdl.SCANCODE_SPACE {
+                        input.jump_pressed = true
+                    } else if ke.scancode == sdl.SCANCODE_1 {
+                        input.weapon_req = game.WEAPON_SHOCK
+                    } else if ke.scancode == sdl.SCANCODE_2 {
+                        input.weapon_req = game.WEAPON_ROCKET
+                    } else if ke.scancode == sdl.SCANCODE_3 {
+                        input.weapon_req = game.WEAPON_FLAK
+                    } else if ke.scancode == sdl.SCANCODE_W || ke.scancode == sdl.SCANCODE_S || ke.scancode == sdl.SCANCODE_A || ke.scancode == sdl.SCANCODE_D {
+                        let di: uint = ke.scancode == sdl.SCANCODE_W ? 0
+                            : (ke.scancode == sdl.SCANCODE_S ? 1 : (ke.scancode == sdl.SCANCODE_A ? 2 : 3))
+                        if now_ns - last_tap_ns[di] <= tap_window_ns {
+                            input.tap_dir = di.to(i32)
+                            last_tap_ns[di] = 0
+                        } else {
+                            last_tap_ns[di] = now_ns
+                        }
+                    }
+                }
+            } else if et == sdl.EVENT_MOUSE_MOTION && mouse_captured {
+                let me = ev.motion()
+                input.mouse_dx += me.xrel
+                input.mouse_dy += me.yrel
+            } else if et == sdl.EVENT_MOUSE_BUTTON_DOWN {
+                let mb = ev.button()
+                if !mouse_captured {
+                    mouse_captured = true
+                    win.set_relative_mouse_mode(true)
+                } else {
+                    if mb.button == sdl.BUTTON_LEFT  : input.fire_primary = true
+                    if mb.button == sdl.BUTTON_RIGHT : input.fire_secondary = true
+                }
+            } else if et == sdl.EVENT_MOUSE_WHEEL && mouse_captured {
+                let mw = ev.wheel()
+                if mw.y > 0.0 : input.weapon_req = ((sim.you.weapon + 2) % 3).to(i32)
+                else if mw.y < 0.0 : input.weapon_req = ((sim.you.weapon + 1) % 3).to(i32)
+            }
+        }
+
+        // Continuous held keys & mouse fire buttons
+        input.forward = sdl.is_scancode_pressed(sdl.SCANCODE_W)
+        input.back    = sdl.is_scancode_pressed(sdl.SCANCODE_S)
+        input.left    = sdl.is_scancode_pressed(sdl.SCANCODE_A)
+        input.right   = sdl.is_scancode_pressed(sdl.SCANCODE_D)
+        if mouse_captured {
+            let mbuttons, _, _ = sdl.get_mouse_state()
+            if (mbuttons & sdl.BUTTON_LMASK) != 0 : input.fire_primary = true
+            if (mbuttons & sdl.BUTTON_RMASK) != 0 : input.fire_secondary = true
+        }
+
+        if isset(shot) {
+            dt = 1.0 / 60.0
+            if shot.drive(sim, &input, sfx) {
+                renderer.capture_path = shot.path
+                running = false
+            }
+        }
+
+        sim.update(dt, input, arena.bvh, arena.jump_pads, sfx)
+        sfx.update()
+
+        let aspect = renderer.width.to(f32) / math.maxf(renderer.height.to(f32), 1.0)
+        sim.build_frame(scene, arena, aspect)
+        renderer.render_frame(scene) ! {
+            println("Render error: " + E.message)
+        }
+
+        fps_accum += dt
+        fps_frames++
+        if fps_accum >= 0.25 {
+            let fps = (fps_frames.to(f32) / fps_accum).to(int)
+            sim.fps = fps
+            sim.frame_ms = (fps_accum / fps_frames.to(f32)) * 1000.0
+            let wname = sim.you.weapon == game.WEAPON_SHOCK ? "Shock Rifle"
+                : (sim.you.weapon == game.WEAPON_ROCKET ? "Rocket Launcher" : "Flak Cannon")
+            win.set_title("VALK ARENA // DM-Aether | %{fps} FPS | %{wname} | You %{sim.you.frags} : %{sim.bot.frags} Bot")
+            fps_accum = 0.0
+            fps_frames = 0
+        }
+    }
+    if isset(shot) {
+        let ms = (sdl.get_ticks_ns() - start_ns).to(f32) / 1_000_000.0 / shot.frames.to(f32)
+        println("Saved " + shot.path + " after %{shot.frames} frames, %{ms:.2f} ms per frame")
+    }
+}

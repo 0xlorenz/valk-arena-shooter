@@ -1,0 +1,255 @@
+// The bot's visible body: thirteen rigid armour parts posed by code (running legs, both hands on the gun) that fly apart when it dies.
+
+use math
+use gfx
+use world
+use audio
+
+// Order of ArenaAssets.fighter_meshes; joint distances match tools/art/gen/actors.py
+value PART_PELVIS (0)
+value PART_TORSO (1)
+value PART_HEAD (2)
+value PART_UPARM (3)
+value PART_FOREARM (4)
+value PART_THIGH (5)
+value PART_SHIN (6)
+value PART_FOOT (7)
+value RIGHT_SIDE (5)      // added to a limb part for its mirrored twin
+value UPARM (0.30)
+value FOREARM (0.34)
+value THIGH (0.46)
+value SHIN (0.48)
+value ANKLE (0.10)
+value HELD_SCALE (0.92)
+
+class Gib {
+    part: int                 // PART_*, or -1 for the weapon
+    weapon: int (0)
+    model: math.Mat4          // pose at the moment of death, rotation only
+    pos: math.Vec3
+    vel: math.Vec3
+    axis: math.Vec3
+    spin: f32
+    angle: f32 (0.0)
+    life: f32
+}
+
+// Limb part from `p` to `q`, its armour turned towards `front`
+fn limb_pose(p: math.Vec3, q: math.Vec3, front: math.Vec3) math.Mat4 {
+    let y = p.sub(q).normalized()
+    let z = front.sub(y.scale(front.dot(y))).normalized()
+    let x = y.cross(z)
+    let r = math.Mat4.identity()
+    r.m[0] = x.x
+    r.m[1] = x.y
+    r.m[2] = x.z
+    r.m[4] = y.x
+    r.m[5] = y.y
+    r.m[6] = y.z
+    r.m[8] = z.x
+    r.m[9] = z.y
+    r.m[10] = z.z
+    r.m[12] = p.x
+    r.m[13] = p.y
+    r.m[14] = p.z
+    return r
+}
+
+// Elbow or knee between `a` and `t`, bending towards `pole`; returns the joint and the reachable end
+fn bend(a: math.Vec3, t: math.Vec3, l1: f32, l2: f32, pole: math.Vec3) (math.Vec3, math.Vec3) {
+    let d = t.sub(a)
+    let len = math.clampf(d.length(), 0.12, (l1 + l2) * 0.999)
+    let dir = d.normalized()
+    let side = pole.sub(dir.scale(pole.dot(dir))).normalized()
+    let along = (l1 * l1 - l2 * l2 + len * len) / (2.0 * len)
+    let out = math.sqrtf(math.maxf(0.0, l1 * l1 - along * along))
+    return (a.add(dir.scale(along)).add(side.scale(out)), a.add(dir.scale(len)))
+}
+
+// Keeps the walk cycle in step with the ground covered
+fn animate(f: Fighter, dt: f32) {
+    let speed: f32 = flat(f.vel).length()
+    let k = math.minf(1.0, dt * 9.0)
+    f.run_amt = math.lerpf(f.run_amt, f.on_ground ? math.clampf(speed / 9.0, 0.0, 1.0) : 0.0, k)
+    f.air_amt = math.lerpf(f.air_amt, f.air_time > 0.06 ? 1.0 : 0.0, k)
+    f.stride += dt * speed * 1.28
+    if speed > 0.8 {
+        // Running direction as seen by the hips: x = to its left, z = ahead
+        let fwd = math.Vec3.new(-math.sinf(f.yaw), 0, -math.cosf(f.yaw))
+        let z = f.vel.dot(fwd) / speed
+        let x = -f.vel.dot(f.right_dir()) / speed
+        f.move_x = math.lerpf(f.move_x, x, k)
+        f.move_z = math.lerpf(f.move_z, z, k)
+        // Hips turn towards the run, backwards running keeps them mostly straight
+        let turn = math.atan2f(x * (z < -0.3 ? -1.0 : 1.0), math.maxf(math.absf(z), 0.35))
+        f.hip_yaw = math.lerpf(f.hip_yaw, math.clampf(turn, -0.7, 0.7), k)
+    } else {
+        f.hip_yaw = math.lerpf(f.hip_yaw, 0.0, k)
+    }
+}
+
+fn hip_height(f: Fighter) f32 {
+    return 1.0 - 0.05 * f.run_amt + math.absf(math.sinf(f.stride)) * 0.05 * f.run_amt - 0.05 * f.air_amt
+}
+
+extend Game {
+    /// Where the bot's gun is in the world.
+    fn held_weapon(f: Fighter) math.Mat4 {
+        let fwd = f.forward_dir()
+        let lean = f.pitch * 0.10
+        let grip = f.pos.add(math.Vec3.new(0, hip_height(f) + 0.27 + lean, 0)).add(f.right_dir().scale(0.20)).add(fwd.scale(0.27 - f.recoil * 0.07))
+        return math.Mat4.translate(grip)
+            .mul(math.Mat4.rotate_y(f.yaw))
+            .mul(math.Mat4.rotate_x(f.pitch + f.recoil * 0.10 - f.switch_t * 0.8))
+            .mul(math.Mat4.scale(math.Vec3.one().scale(HELD_SCALE)))
+    }
+
+    // World pose of every part, in drawing order: (part, model)
+    fn body_pose(f: Fighter) Array[(int, math.Mat4)] {
+        let out = Array[(int, math.Mat4)]{}
+        let half: f32 = math.PI.to(f32)
+        let hip = f.pos.add(math.Vec3.new(0, hip_height(f), 0))
+        let face = f.yaw + half
+        let pelvis = math.Mat4.translate(hip).mul(math.Mat4.rotate_y(face + f.hip_yaw)).mul(math.Mat4.rotate_x(0.10 * f.run_amt))
+        let front = pelvis.transform_dir(math.Vec3.new(0, 0, 1))
+        out.append((PART_PELVIS, pelvis))
+
+        // Legs: each foot travels back on the ground and forward through the air, along the running direction
+        let ahead = math.Vec3.new(-math.sinf(f.yaw), 0, -math.cosf(f.yaw))
+        let left = f.right_dir().neg()
+        let run = left.scale(f.move_x).add(ahead.scale(f.move_z))
+        each Array[f32]{ 1.0, -1.0 } as s {
+            let side: int = s > 0.0 ? 0 : RIGHT_SIDE
+            let phase = f.stride + (s > 0.0 ? 0.0 : half)
+            let swing = math.cosf(phase)
+            let lift = math.maxf(0.0, -math.sinf(phase))
+            let joint = pelvis.transform_point(math.Vec3.new(s * 0.18, 0, 0))
+            let ground = f.pos.add(left.scale(s * (0.31 - 0.08 * f.run_amt))).add(ahead.scale(s * 0.17 * (1.0 - f.run_amt)))
+                .add(run.scale(swing * 0.46 * f.run_amt)).add(math.Vec3.new(0, ANKLE + lift * 0.26 * f.run_amt, 0))
+            let tuck = joint.add(ahead.scale(s > 0.0 ? 0.24 : -0.20)).add(math.Vec3.new(0, s > 0.0 ? -0.62 : -0.74, 0))
+            let knee, ankle = bend(joint, ground.lerp(tuck, f.air_amt), THIGH, SHIN, front.add(left.scale(s * 0.25)).add(math.Vec3.new(0, 0.2, 0)))
+            out.append((PART_THIGH + side, limb_pose(joint, knee, front)))
+            out.append((PART_SHIN + side, limb_pose(knee, ankle, front)))
+            let toe = lift * 0.55 * f.run_amt - math.maxf(0.0, swing) * 0.25 * f.run_amt + f.air_amt * 0.45
+            out.append((PART_FOOT + side, math.Mat4.translate(ankle).mul(math.Mat4.rotate_y(face + f.hip_yaw * 0.8 + s * 0.22 * (1.0 - f.run_amt))).mul(math.Mat4.rotate_x(toe))))
+        }
+
+        // Chest follows the aim, left shoulder forward; the head looks straight at the target
+        let torso = math.Mat4.translate(hip).mul(math.Mat4.rotate_y(face - 0.35)).mul(math.Mat4.rotate_x(0.07 + 0.10 * f.run_amt - f.pitch * 0.45))
+        out.append((PART_TORSO, torso))
+        out.append((PART_HEAD, math.Mat4.translate(torso.transform_point(math.Vec3.new(0, 0.605, 0.03))).mul(math.Mat4.rotate_y(face)).mul(math.Mat4.rotate_x(-f.pitch * 0.8))))
+
+        // Right hand on the grip, left hand under the barrel
+        let gun = this.held_weapon(f)
+        each Array[f32]{ -1.0, 1.0 } as s {
+            let shoulder = torso.transform_point(math.Vec3.new(s * 0.345, 0.50, -0.01))
+            let hand = gun.transform_point(s < 0.0 ? math.Vec3.new(0.02, -0.05, 0.02) : math.Vec3.new(-0.05, -0.07, -0.30))
+            let side: int = s > 0.0 ? 0 : RIGHT_SIDE
+            let pole = math.Vec3.new(0, -1, 0).add(left.scale(s * 0.75))
+            let elbow, wrist = bend(shoulder, hand, UPARM, FOREARM, pole)
+            out.append((PART_UPARM + side, limb_pose(shoulder, elbow, ahead.add(left.scale(s * 0.5)))))
+            out.append((PART_FOREARM + side, limb_pose(elbow, wrist, math.Vec3.up().add(left.scale(s * 0.6)))))
+        }
+        return out
+    }
+
+    fn draw_bot(scene: gfx.FrameScene, arena: world.ArenaAssets) {
+        let f = this.bot
+        each this.gibs as g {
+            let mesh = g.part >= 0 ? (arena.fighter_meshes.get(g.part.to(uint)) ! continue) : (arena.weapon_meshes.get(g.weapon.to(uint)) ! continue)
+            let mat = g.part >= 0 ? arena.mat_fighter : (arena.held_mats.get(g.weapon.to(uint)) ! continue)
+            let model = math.Mat4.translate(g.pos).mul(math.Quat.from_axis_angle(g.axis, g.angle).to_mat4()).mul(g.model)
+            scene.draws.append(gfx.DrawItem { mesh: mesh, mat: mat, model: model })
+        }
+        if !f.alive() : return
+        // Shimmers while it can't be hurt yet
+        let flash = f.hit_flash * 5.0 + (f.grace_t > 0.0 ? 0.25 + 0.20 * math.sinf(this.time * 22.0) : 0.0)
+        each this.body_pose(f) as part, model {
+            scene.draws.append(gfx.DrawItem { mesh: arena.fighter_meshes.get(part.to(uint)) ! continue, mat: arena.mat_fighter, model: model, flash: flash })
+        }
+        let gun = this.held_weapon(f)
+        let wi = f.weapon.to(uint)
+        scene.draws.append(gfx.DrawItem { mesh: arena.weapon_meshes.get(wi) ! return, mat: arena.held_mats.get(wi) ! return, model: gun })
+        // A soft lamp of its own keeps the paint and steel readable in dark corners
+        scene.add_light(f.chest().add(f.forward_dir().scale(1.1)).add(math.Vec3.new(0, 0.9, 0)), 4.0, math.Vec3.new(1.0, 0.97, 0.82), 3.2, 0.0)
+        if f.muzzle_t > 0.0 {
+            let life = f.muzzle_t / 0.07
+            this.add_particle(scene.particles, gun.transform_point(muzzle_tip(f.weapon)), 0.45 + 0.25 * life, f.muzzle_color, life, math.Vec3.new(this.time * 31.0, 0, 0), KIND_FLASH)
+        }
+    }
+
+    fn break_apart(f: Fighter, away: math.Vec3, sfx: audio.SoundEngine) {
+        let mid = f.chest()
+        let push = flat(away).normalized().scale(2.6)
+        let parts = this.body_pose(f)
+        parts.append((-1, this.held_weapon(f)))
+        each parts as part, model {
+            let m = model
+            let at = math.Vec3.new(m.m[12], m.m[13], m.m[14])
+            m.m[12] = 0.0
+            m.m[13] = 0.0
+            m.m[14] = 0.0
+            let out = at.sub(mid).normalized()
+            this.gibs.append(Gib {
+                part: part, weapon: f.weapon, model: m, pos: at
+                vel: f.vel.scale(0.5).add(push).add(out.scale(1.5 + this.randf() * 2.5)).add(math.Vec3.new(this.rand_signed(), 2.0 + this.randf() * 2.6, this.rand_signed()))
+                axis: math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed() + 0.01)
+                spin: 3.0 + this.randf() * 8.0
+                life: 7.0 + this.randf() * 2.0
+            })
+        }
+        sfx.play_3d(audio.SFX_KILL, mid, this.you.eye_pos(), this.you.right_dir(), 0.85)
+        this.add_temp_light(mid, 16.0, math.Vec3.new(1.0, 0.45, 0.20), 90.0, 0.45)
+        this.spawn_smoke(mid, math.Vec3.up(), math.Vec3.new(0.085, 0.092, 0.095), 9, 0.65, 1.6)
+        let i: int = 0
+        while i < 9 {
+            let dir = math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed()).normalized()
+            let life = 0.22 + this.randf() * 0.30
+            this.spawn_particle(Particle {
+                pos: mid, vel: dir.scale(1.0 + this.randf() * 3.0), color: math.Vec3.one().scale(2.6),
+                size: 0.35 + this.randf() * 0.35, grow: 1.6, life: life, max_life: life, kind: KIND_FIRE
+            })
+            i++
+        }
+        this.spawn_flash(mid, math.Vec3.new(34.0, 16.0, 8.0), 2.2, 0.14)
+        this.spawn_sparks(mid, math.Vec3.up(), math.Vec3.new(2.0, 16.0, 7.0), 40, 12.0)
+        this.spawn_sparks(mid, math.Vec3.up(), math.Vec3.new(16.0, 7.0, 1.6), 45, 10.0)
+    }
+
+    fn update_gibs(dt: f32, bvh: math.Bvh) {
+        let i: uint = 0
+        while i < this.gibs.length {
+            let g = this.gibs.get(i) ! break
+            g.life -= dt
+            if g.life <= 0.0 {
+                this.gibs.remove(i)
+                continue
+            }
+            i++
+            // Sinks into the floor at the end instead of popping away
+            if g.life < 0.6 {
+                g.pos.y -= dt * 0.6
+                continue
+            }
+            if g.vel.length_sq() < 0.02 : continue
+            g.vel.y -= GRAVITY * 0.8 * dt
+            g.angle += g.spin * dt
+            let step = g.vel.scale(dt)
+            let len = step.length()
+            let dir = step.scale(1.0 / math.maxf(len, 0.0001))
+            let hit = bvh.raycast(g.pos, dir, len + 0.12)
+            if hit.hit {
+                let n = hit.normal.dot(dir) > 0.0 ? hit.normal.neg() : hit.normal
+                g.pos = hit.pos.add(n.scale(0.12))
+                g.vel = g.vel.sub(n.scale(1.38 * g.vel.dot(n))).scale(0.62)
+                g.spin *= 0.5
+                if n.y > 0.6 && g.vel.length() < 1.2 {
+                    g.vel = math.Vec3.zero()
+                    g.spin = 0.0
+                }
+            } else {
+                g.pos = g.pos.add(step)
+            }
+        }
+    }
+}

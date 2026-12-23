@@ -1,0 +1,314 @@
+// Sample-based sound engine: WAV one-shots with random variations, 3D panning + distance filtering, seamless loops, master limiter.
+
+use valk.fs
+use sdl
+use math
+
++ value SFX_SHOCK_FIRE (0)
++ value SFX_SHOCK_ORB (1)
++ value SFX_SHOCK_COMBO (2)
++ value SFX_ROCKET_FIRE (3)
++ value SFX_EXPLOSION (4)
++ value SFX_FLAK_FIRE (5)
++ value SFX_RICOCHET (6)
++ value SFX_JUMPPAD (7)
++ value SFX_DODGE (8)
++ value SFX_HIT (9)
++ value SFX_KILL (10)
++ value SFX_FLAK_LOB (11)
++ value SFX_SPARK_HIT (12)
++ value SFX_JUMP (13)
++ value SFX_LAND (14)
++ value SFX_STEP (15)
++ value SFX_SWITCH (16)
++ value SFX_RESPAWN (17)
++ value SFX_HURT (18)
++ value SFX_DEATH (19)
++ value SFX_COUNT (20)
+
++ value LOOP_AMBIENCE (0)
++ value LOOP_REACTOR (1)
++ value LOOP_ROCKET (2)
++ value LOOP_ORB (3)
+value LOOP_COUNT (4)
+
+value SAMPLE_RATE (48000)
+value CHUNK (256)              // frames mixed per step
+value TARGET_BYTES (14400)     // ~37 ms of queued stereo f32
+value MAX_VOICES (32)
+
+/// 16-bit PCM WAV, decoded while mixing.
++ class Sample {
+    + data: &[u8]
+    + offset: uint
+    + frames: uint
+    + channels: uint
+
+    + static fn load(path: String) ?Sample {
+        let d = fs.read(path) ! return null
+        return Sample.parse(d)
+    }
+
+    + static fn parse(d: &[u8]) ?Sample {
+        if d.length < 44 || d[0] != 'R' || d[1] != 'I' || d[8] != 'W' : return null
+        let channels: uint = 0
+        let p: uint = 12
+        while p + 8 <= d.length {
+            let size = d[p + 4].to(uint) | (d[p + 5].to(uint) << 8) | (d[p + 6].to(uint) << 16) | (d[p + 7].to(uint) << 24)
+            if d[p] == 'f' && d[p + 1] == 'm' {
+                channels = d[p + 10].to(uint)
+                if d[p + 22] != 16 : return null
+            } else if d[p] == 'd' && d[p + 1] == 'a' {
+                if channels == 0 || channels > 2 || p + 8 + size > d.length : return null
+                return Sample { data: d, offset: p + 8, frames: size / (channels * 2), channels: channels }
+            }
+            p += 8 + size + (size & 1)
+        }
+        return null
+    }
+
+    + fn at(frame: uint, ch: uint) f32 {
+        let i = this.offset + (frame * this.channels + (ch < this.channels ? ch : 0)) * 2
+        let v = this.data[i].to(i32) | (this.data[i + 1].to(i32) << 8)
+        if v >= 32768 : v -= 65536
+        return v.to(f32) / 32768.0
+    }
+}
+
+class Voice {
+    sample: Sample
+    pos: f32 (0)       // fractional part of the play position
+    frame: uint (0)
+    rate: f32 (1.0)
+    gain_l: f32 (0)
+    gain_r: f32 (0)
+    target_l: f32 (0)  // gains glide towards the targets (loops)
+    target_r: f32 (0)
+    lowpass: f32 (1.0) // one-pole coefficient, 1 = open
+    lp_l: f32 (0)
+    lp_r: f32 (0)
+    looped: bool (false)
+    done: bool (false)
+
+    fn mix(buf: local mut &[f32]) {
+        let s = this.sample
+        let gl = this.gain_l
+        let gr = this.gain_r
+        let sl = (this.target_l - gl) / CHUNK.to(f32)
+        let sr = (this.target_r - gr) / CHUNK.to(f32)
+        let i: uint = 0
+        while i < CHUNK {
+            let n = this.frame + 1
+            if n >= s.frames {
+                if !this.looped {
+                    this.done = true
+                    return
+                }
+                n = 0
+            }
+            let l = s.at(this.frame, 0)
+            let r = s.channels > 1 ? s.at(this.frame, 1) : l
+            let l1 = s.at(n, 0)
+            let r1 = s.channels > 1 ? s.at(n, 1) : l1
+            l += (l1 - l) * this.pos
+            r += (r1 - r) * this.pos
+            this.lp_l += (l - this.lp_l) * this.lowpass
+            this.lp_r += (r - this.lp_r) * this.lowpass
+            gl += sl
+            gr += sr
+            buf[i * 2] += this.lp_l * gl
+            buf[i * 2 + 1] += this.lp_r * gr
+            this.pos += this.rate
+            while this.pos >= 1.0 {
+                this.pos -= 1.0
+                this.frame++
+                if this.frame >= s.frames : this.frame = 0
+            }
+            i++
+        }
+        this.gain_l = gl
+        this.gain_r = gr
+    }
+}
+
+fn load_set(name: String, count: int) Array[Sample] {
+    let out = Array[Sample]{}
+    let i: int = 0
+    while i < count {
+        let s = Sample.load("assets/sounds/%{name}_%{i}.wav")
+        if isset(s) : out.append(s)
+        else : println("Missing sound: assets/sounds/%{name}_%{i}.wav")
+        i++
+    }
+    return out
+}
+
++ class SoundEngine {
+    stream: ?sdl.AudioStream (null)
+    sets: Array[Array[Sample]] (.{})
+    last: Array[uint] (.{})
+    + master: f32 (0.5)      // overall volume, 0..1
+    loops: Array[?Voice] (.{})
+    voices: Array[Voice] (.{})
+    rng: u32 (0x12345678)
+    limiter: f32 (1.0)
+    mix_buf: mut &[f32] ([f32]{ 0.0 x 512 })
+    mix_bytes: mut &[u8] ([u8]{ 0 x 2048 })
+
+    + static fn create() SoundEngine {
+        let eng = SoundEngine {}
+        // Same order as the SFX_* values
+        let names = Array[(String, int)]{
+            ("shock_fire", 3), ("shock_orb", 2), ("shock_combo", 2), ("rocket_fire", 3), ("explosion", 3), ("flak_fire", 3),
+            ("ricochet", 6), ("jumppad", 1), ("dodge", 2), ("hit", 3), ("kill", 2), ("flak_lob", 2),
+            ("spark_hit", 3), ("jump", 2), ("land", 2), ("step", 8), ("switch", 3), ("respawn", 1),
+            ("hurt", 3), ("death", 1)
+        }
+        each names as name, count {
+            eng.sets.append(load_set(name, count))
+            eng.last.append(0)
+        }
+        // Same order as the LOOP_* values
+        each Array[String]{ "ambience_loop", "reactor_loop", "rocket_loop", "orb_loop" } as name {
+            let s = Sample.load("assets/sounds/" + name + "_0.wav")
+            eng.loops.append(isset(s) ? Voice { sample: s, looped: true } : null)
+        }
+        let spec = sdl.AudioSpec { format: sdl.AUDIO_F32, channels: 2, freq: SAMPLE_RATE }
+        let st = sdl.AudioStream.open_default_playback(spec) ! null
+        if isset(st) {
+            st.resume()
+            eng.stream = st
+        }
+        return eng
+    }
+
+    fn randf() f32 {
+        this.rng = this.rng * 1664525 + 1013904223
+        return ((this.rng >> 8) & 0xFFFFFF).to(f32) / 16777216.0
+    }
+
+    /// Plays a random variation of `kind`; `jitter` is the random pitch range (0.04 = +-4%).
+    + fn play(kind: int, volume: f32 (0.8), pan: f32 (0.0), lowpass: f32 (1.0), jitter: f32 (0.035)) {
+        let set = this.sets.get(kind.to(uint)) ! return
+        if set.length == 0 : return
+        let k = (this.randf() * set.length.to(f32)).to(uint) % set.length
+        if set.length > 1 && k == (this.last.get(kind.to(uint)) ! 0) : k = (k + 1) % set.length
+        this.last.set(kind.to(uint), k) _
+        let s = set.get(k) ! return
+        if this.voices.length >= MAX_VOICES : this.voices.remove(0)
+        let gl = volume * pan_left(pan)
+        let gr = volume * pan_left(-pan)
+        this.voices.append(Voice {
+            sample: s
+            rate: 1.0 + (this.randf() * 2.0 - 1.0) * jitter
+            gain_l: gl, gain_r: gr, target_l: gl, target_r: gr
+            lowpass: lowpass
+        })
+    }
+
+    + fn play_3d(kind: int, src: math.Vec3, listener_pos: math.Vec3, listener_right: math.Vec3, base_vol: f32 (0.85)) {
+        let gain, pan, lowpass = spatial(src, listener_pos, listener_right)
+        if gain * base_vol < 0.015 : return
+        this.play(kind, base_vol * gain, pan, lowpass)
+    }
+
+    /// Sets a loop's volume, pan and pitch for this frame; volume 0 fades it out.
+    + fn set_loop(slot: int, volume: f32, pan: f32 (0.0), pitch: f32 (1.0), lowpass: f32 (1.0)) {
+        let v = (this.loops.get(slot.to(uint)) ! return) ?? return
+        v.target_l = volume * pan_left(pan)
+        v.target_r = volume * pan_left(-pan)
+        v.rate = pitch
+        v.lowpass = lowpass
+    }
+
+    + fn set_loop_3d(slot: int, src: math.Vec3, listener_pos: math.Vec3, listener_right: math.Vec3, volume: f32, pitch: f32 (1.0)) {
+        let gain, pan, lowpass = spatial(src, listener_pos, listener_right)
+        this.set_loop(slot, volume * gain, pan, pitch, lowpass)
+    }
+
+    + fn update() {
+        let st = this.stream ?? return
+        // Fill up to the target latency, however long the last frame took
+        let guard: int = 0
+        while st.queued_bytes() < TARGET_BYTES && guard < 24 {
+            this.mix_chunk()
+            st.put_data(this.mix_bytes)
+            guard++
+        }
+    }
+
+    /// Mixes the next chunk; returns its peak level.
+    + fn mix_chunk() f32 {
+        let i: uint = 0
+        while i < CHUNK * 2 {
+            this.mix_buf[i] = 0.0
+            i++
+        }
+        each this.loops as lv {
+            let v = lv ?? continue
+            if v.gain_l + v.gain_r + v.target_l + v.target_r > 0.0005 : v.mix(this.mix_buf)
+        }
+        each this.voices as v : v.mix(this.mix_buf)
+        this.voices.remove_where(fn(v) { return v.done })
+
+        // Master volume first, so the limiter only works when a lot happens at once: 0.7 ms attack ramp, ~200 ms release
+        let peak: f32 = 0.0
+        i = 0
+        while i < CHUNK * 2 {
+            this.mix_buf[i] = this.mix_buf[i] * this.master
+            peak = math.maxf(peak, math.absf(this.mix_buf[i]))
+            i++
+        }
+        let want: f32 = peak > 0.9 ? 0.9 / peak : 1.0
+        let from = this.limiter
+        let to = want < from ? want : from + (want - from) * 0.027
+        this.limiter = to
+        let out_peak: f32 = 0.0
+        i = 0
+        while i < CHUNK * 2 {
+            let ramp: f32 = want < from ? 64.0 : (CHUNK * 2).to(f32)
+            let x = soft_clip(this.mix_buf[i] * (from + (to - from) * math.minf(1.0, i.to(f32) / ramp)))
+            out_peak = math.maxf(out_peak, math.absf(x))
+            let bits = x.to_bits()
+            let bo = i * 4
+            this.mix_bytes[bo + 0] = (bits & 0xFF).to(u8)
+            this.mix_bytes[bo + 1] = ((bits >> 8) & 0xFF).to(u8)
+            this.mix_bytes[bo + 2] = ((bits >> 16) & 0xFF).to(u8)
+            this.mix_bytes[bo + 3] = ((bits >> 24) & 0xFF).to(u8)
+            i++
+        }
+        return out_peak
+    }
+
+    + fn sample_count(kind: int) uint {
+        let set = this.sets.get(kind.to(uint)) ! return 0
+        return set.length
+    }
+
+    + fn destroy() {
+        let st = this.stream ?? return
+        this.stream = null
+        st.destroy()
+    }
+}
+
+// Straight through up to 0.8, then bends smoothly towards 1.
+fn soft_clip(x: f32) f32 {
+    let a = math.absf(x)
+    if a <= 0.8 : return x
+    let over = (a - 0.8) / 0.2
+    let y = 0.8 + 0.2 * over / (1.0 + over)
+    return x < 0.0 ? -y : y
+}
+
+fn pan_left(pan: f32) f32 {
+    return math.sqrtf(math.clampf(0.5 - pan * 0.42, 0.0, 1.0)) * 1.4142
+}
+
+// Gain, pan and air-absorption low-pass for a sound source.
+fn spatial(src: math.Vec3, pos: math.Vec3, right: math.Vec3) (f32, f32, f32) {
+    let d = src.sub(pos)
+    let dist = d.length()
+    let pan = dist > 0.01 ? math.clampf(d.normalized().dot(right), -1.0, 1.0) * math.clampf(dist * 0.5, 0.0, 1.0) : 0.0
+    return (1.0 / (1.0 + dist * dist * 0.008), pan, 1.0 / (1.0 + dist * 0.09))
+}

@@ -1,0 +1,307 @@
+// Where the bot can go: a 1 m grid of floor spots built from the collision world, linked by walking, jump pads, drops and jumps over railings.
+
+use math
+use world
+
+value NAV_N (44)
+value LINK_WALK (0)
+value LINK_PAD (1)
+value LINK_DROP (2)   // off the open front of a balcony
+value LINK_JUMP (3)   // over a railing
+
+struct NavLink {
+    to: uint
+    cost: f32
+    kind: int
+}
+
+struct NavStep {
+    at: math.Vec3
+    kind: int
+}
+
++ class Nav {
+    + nodes: Array[math.Vec3] (.{})
+    links: Array[Array[NavLink]] (.{})
+    cells: Array[Array[uint]] (.{})
+    // Search state, reused
+    cost: Array[f32] (.{})
+    from: Array[int] (.{})
+    via: Array[int] (.{})
+    heap_k: Array[f32] (.{})
+    heap_v: Array[uint] (.{})
+
+    + static fn build(bvh: math.Bvh, pads: Array[world.JumpPad]) Nav {
+        let n = Nav {}
+        let buf = Array[u32]{}
+        let iz: int = 0
+        while iz < NAV_N {
+            let ix: int = 0
+            while ix < NAV_N {
+                let cell = Array[uint]{}
+                let x = ix.to(f32) - 21.5
+                let z = iz.to(f32) - 21.5
+                let near_pad = false
+                each pads as p {
+                    if (p.pos.x - x) * (p.pos.x - x) + (p.pos.z - z) * (p.pos.z - z) < 1.9 * 1.9 : near_pad = true
+                }
+                let y: f32 = 9.0
+                while y > -0.4 {
+                    let hit = bvh.raycast(math.Vec3.new(x, y, z), math.Vec3.new(0, -1, 0), y + 0.6)
+                    if !hit.hit : break
+                    if math.absf(hit.normal.y) > 0.62 && hit.pos.y > -0.2 && !(near_pad && hit.pos.y < 1.0) && fits(bvh, hit.pos, buf) {
+                        cell.append(n.nodes.length)
+                        n.nodes.append(hit.pos)
+                        n.links.append(Array[NavLink]{})
+                    }
+                    y = hit.pos.y - 0.6
+                }
+                n.cells.append(cell)
+                ix++
+            }
+            iz++
+        }
+        // Walking between neighbours
+        let i: uint = 0
+        let grid = n.nodes.length
+        while i < grid {
+            let a = n.nodes.get(i) ! break
+            let dz: int = -1
+            while dz <= 1 {
+                let dx: int = -1
+                while dx <= 1 {
+                    if dx != 0 || dz != 0 {
+                        let j = n.find(math.Vec3.new(a.x + dx.to(f32), a.y, a.z + dz.to(f32)), 0.8)
+                        if j >= 0 {
+                            let b = n.nodes.get(j.to(uint)) ! a
+                            if walkable(bvh, a, b, buf) : n.link(i, j.to(uint), b.sub(a).length(), LINK_WALK)
+                        }
+                    }
+                    dx++
+                }
+                dz++
+            }
+            i++
+        }
+        // Jump pads: one spot in the middle, reached from around it
+        each pads as p {
+            let land = n.find(p.target, 0.8)
+            if land < 0 : continue
+            let id = n.nodes.length
+            n.nodes.append(p.pos)
+            n.links.append(Array[NavLink]{})
+            n.link(id, land.to(uint), 9.0, LINK_PAD)
+            i = 0
+            while i < grid {
+                let a = n.nodes.get(i) ! break
+                let d = math.Vec3.new(a.x - p.pos.x, 0, a.z - p.pos.z).length()
+                if a.y < 1.0 && d < 3.0 : n.link(i, id, d, LINK_WALK)
+                i++
+            }
+        }
+        // Ways down
+        i = 0
+        while i < grid {
+            let a = n.nodes.get(i) ! break
+            if math.absf(a.y - 4.2) < 0.1 {
+                let sx: f32 = a.x > 0.0 ? 1.0 : -1.0
+                let sz: f32 = a.z > 0.0 ? 1.0 : -1.0
+                let ax = math.absf(a.x)
+                let az = math.absf(a.z)
+                if ax < 0.6 && math.absf(az - 9.5) < 0.1 : n.link_down(i, math.Vec3.new(a.x, 0, sz * 6.5), LINK_DROP)
+                if math.absf(az - 16.5) < 0.1 && ax > 4.0 && ax < 13.0 : n.link_down(i, math.Vec3.new(a.x, 0, sz * 11.5), LINK_JUMP)
+                if math.absf(ax - 16.5) < 0.1 && az > 3.5 && az < 13.0 : n.link_down(i, math.Vec3.new(sx * 11.5, 0, a.z), LINK_JUMP)
+            }
+            i++
+        }
+        return n
+    }
+
+    fn link(a: uint, b: uint, cost: f32, kind: int) {
+        let l = this.links.get(a) ! return
+        l.append(NavLink { to: b, cost: cost, kind: kind })
+    }
+
+    fn link_down(a: uint, to: math.Vec3, kind: int) {
+        let j = this.find(to, 0.3)
+        if j >= 0 : this.link(a, j.to(uint), 6.0, kind)
+    }
+
+    /// The node in the grid cell around `p` at about its height, or -1.
+    fn find(p: math.Vec3, dy: f32) int {
+        let ix = (p.x + 22.0).to(int)
+        let iz = (p.z + 22.0).to(int)
+        if p.x < -22.0 || p.z < -22.0 || ix >= NAV_N || iz >= NAV_N : return -1
+        let cell = this.cells.get((iz * NAV_N + ix).to(uint)) ! return -1
+        let best: int = -1
+        let best_d = dy
+        each cell as i {
+            let q = this.nodes.get(i) ! continue
+            let d = math.absf(q.y - p.y)
+            if d < best_d {
+                best_d = d
+                best = i.to(int)
+            }
+        }
+        return best
+    }
+
+    /// Nearest node, also when `p` is in the air, against a wall or on a pad.
+    + fn nearest(p: math.Vec3) uint {
+        let best: uint = 0
+        let best_d: f32 = 1.0e9
+        let i: uint = 0
+        while i < this.nodes.length {
+            let q = this.nodes.get(i) ! break
+            let dy = p.y - q.y
+            // Someone in the air belongs to the floor below them
+            let d = (q.x - p.x) * (q.x - p.x) + (q.z - p.z) * (q.z - p.z) + (dy < -0.8 ? dy * dy * 30.0 : dy * dy * 0.6)
+            let l = this.links.get(i) ! break
+            if d < best_d && l.length > 0 {
+                best_d = d
+                best = i
+            }
+            i++
+        }
+        return best
+    }
+
+    /// True when you can run from `a` in a straight line to `b`.
+    fn straight(a: math.Vec3, b: math.Vec3) bool {
+        let d = math.Vec3.new(b.x - a.x, 0, b.z - a.z)
+        let len = d.length()
+        let steps = (len / 0.45).to(int) + 1
+        let y = a.y
+        let i: int = 1
+        while i <= steps {
+            let k = i.to(f32) / steps.to(f32)
+            let j = this.find(math.Vec3.new(a.x + d.x * k, y, a.z + d.z * k), 0.6)
+            if j < 0 : return false
+            y = (this.nodes.get(j.to(uint)) ! return false).y
+            i++
+        }
+        return math.absf(y - b.y) < 0.8
+    }
+
+    /// Shortest way as a list of steps, without the starting node; empty when there is none.
+    + fn path(start: uint, goal: uint) Array[NavStep] {
+        let out = Array[NavStep]{}
+        let count = this.nodes.length
+        while this.cost.length < count {
+            this.cost.append(0.0)
+            this.from.append(-1)
+            this.via.append(0)
+        }
+        let i: uint = 0
+        while i < count {
+            this.cost.set(i, 1.0e9) _
+            i++
+        }
+        let target = this.nodes.get(goal) ! return out
+        this.heap_k.clear()
+        this.heap_v.clear()
+        this.cost.set(start, 0.0) _
+        this.from.set(start, -1) _
+        this.push(0.0, start)
+        while this.heap_v.length > 0 {
+            let key = this.heap_k.get(0) ! break
+            let at = this.pop()
+            if at == goal : break
+            let base = this.cost.get(at) ! break
+            let here = this.nodes.get(at) ! break
+            if key > base + here.sub(target).length() * 0.8 + 0.01 : continue   // an outdated entry
+            each (this.links.get(at) ! break) as l {
+                let c = base + l.cost
+                if c < (this.cost.get(l.to) ! 0.0) {
+                    this.cost.set(l.to, c) _
+                    this.from.set(l.to, at.to(int)) _
+                    this.via.set(l.to, l.kind) _
+                    let q = this.nodes.get(l.to) ! continue
+                    this.push(c + q.sub(target).length() * 0.8, l.to)
+                }
+            }
+        }
+        if (this.cost.get(goal) ! 1.0e9) > 1.0e8 : return out
+        let back = Array[NavStep]{}
+        let k = goal.to(int)
+        while k >= 0 && k != start.to(int) {
+            back.append(NavStep { at: this.nodes.get(k.to(uint)) ! break, kind: this.via.get(k.to(uint)) ! 0 })
+            k = this.from.get(k.to(uint)) ! -1
+        }
+        i = back.length
+        while i > 0 {
+            i--
+            out.append(back.get(i) ! break)
+        }
+        return out
+    }
+
+    fn push(k: f32, v: uint) {
+        let i = this.heap_v.length
+        this.heap_k.append(k)
+        this.heap_v.append(v)
+        while i > 0 {
+            let up = (i - 1) / 2
+            let uk = this.heap_k.get(up) ! return
+            if uk <= k : return
+            this.heap_k.set(i, uk) _
+            this.heap_v.set(i, this.heap_v.get(up) ! 0) _
+            this.heap_k.set(up, k) _
+            this.heap_v.set(up, v) _
+            i = up
+        }
+    }
+
+    fn pop() uint {
+        let top = this.heap_v.get(0) ! 0
+        let last = this.heap_v.length - 1
+        let k = this.heap_k.get(last) ! 0.0
+        let v = this.heap_v.get(last) ! 0
+        this.heap_k.remove(last)
+        this.heap_v.remove(last)
+        if last == 0 : return top
+        let i: uint = 0
+        while true {
+            let c = i * 2 + 1
+            if c >= last : break
+            let ck = this.heap_k.get(c) ! break
+            if c + 1 < last {
+                let rk = this.heap_k.get(c + 1) ! ck
+                if rk < ck {
+                    c++
+                    ck = rk
+                }
+            }
+            if ck >= k : break
+            this.heap_k.set(i, ck) _
+            this.heap_v.set(i, this.heap_v.get(c) ! 0) _
+            i = c
+        }
+        this.heap_k.set(i, k) _
+        this.heap_v.set(i, v) _
+        return top
+    }
+}
+
+// Room for a standing fighter with the feet at `p`
+fn fits(bvh: math.Bvh, p: math.Vec3, buf: Array[u32]) bool {
+    let r: f32 = PLAYER_RADIUS
+    bvh.query_aabb(math.Aabb { lo: math.Vec3.new(p.x - r, p.y, p.z - r), hi: math.Vec3.new(p.x + r, p.y + PLAYER_HEIGHT, p.z + r) }, buf)
+    each buf as ti {
+        let tri = bvh.tris.get(ti.to(uint)) ! continue
+        each Array[f32]{ 0.60, 0.97, 1.34 } as h {
+            let c = p.add(math.Vec3.new(0, h, 0))
+            if math.closest_point_on_tri(c, tri.a, tri.b, tri.c).sub(c).length_sq() < r * r : return false
+        }
+    }
+    return true
+}
+
+fn walkable(bvh: math.Bvh, a: math.Vec3, b: math.Vec3, buf: Array[u32]) bool {
+    each Array[f32]{ 0.25, 0.5, 0.75 } as k {
+        let p = a.lerp(b, k)
+        let hit = bvh.raycast(p.add(math.Vec3.new(0, 0.9, 0)), math.Vec3.new(0, -1, 0), 1.5)
+        if !hit.hit || math.absf(hit.pos.y - p.y) > 0.4 || !fits(bvh, hit.pos, buf) : return false
+    }
+    return true
+}

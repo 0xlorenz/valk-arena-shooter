@@ -1,0 +1,631 @@
+use valk.core
+use math
+use gltf
+use gfx
+use audio
+use world
+use game
+
+test "math Mat4 multiply, inverse, and projection" {
+    let t = math.Mat4.translate(math.Vec3.new(3.0, -2.0, 5.0))
+    let r = math.Mat4.rotate_y(0.75)
+    let m = t.mul(r)
+    let inv = m.inverse()
+    let id = m.mul(inv)
+    assert(math.absf(id.m[0] - 1.0) < 0.001)
+    assert(math.absf(id.m[5] - 1.0) < 0.001)
+    assert(math.absf(id.m[10] - 1.0) < 0.001)
+    assert(math.absf(id.m[15] - 1.0) < 0.001)
+    assert(math.absf(id.m[12]) < 0.001)
+    assert(math.absf(id.m[13]) < 0.001)
+    assert(math.absf(id.m[14]) < 0.001)
+}
+
+test "BVH raycast and closest point on triangle" {
+    let tris = Array[math.Tri]{}
+    tris.append(math.Tri.new(math.Vec3.new(-2, 0, -2), math.Vec3.new(2, 0, -2), math.Vec3.new(2, 0, 2)))
+    tris.append(math.Tri.new(math.Vec3.new(-2, 0, -2), math.Vec3.new(2, 0, 2), math.Vec3.new(-2, 0, 2)))
+    let bvh = math.Bvh.build(tris)
+
+    let hit = bvh.raycast(math.Vec3.new(0, 5, 0), math.Vec3.new(0, -1, 0), 20.0)
+    assert(hit.hit)
+    assert(math.absf(hit.t - 5.0) < 0.001)
+    assert(math.absf(hit.pos.y) < 0.001)
+
+    let miss = bvh.raycast(math.Vec3.new(10, 5, 0), math.Vec3.new(0, -1, 0), 20.0)
+    assert(!miss.hit)
+
+    let cp = math.closest_point_on_tri(math.Vec3.new(0.5, 3.0, 0.5), math.Vec3.new(-2, 0, -2), math.Vec3.new(2, 0, 2), math.Vec3.new(-2, 0, 2))
+    assert(math.absf(cp.y) < 0.001)
+}
+
+test "vertex layouts match the shaders and the art exporter" {
+    assert(size_of(gltf.Vertex) == 48)
+    assert(size_of(gfx.WorldVertex) == 44)
+    assert(size_of(gfx.ParticleInstance) == 48)
+    assert(size_of(gfx.HudVertex) == 32)
+}
+
+test "glTF vertices pack into the world layout" {
+    let v = Array[gltf.Vertex]{ gltf.Vertex { normal: math.Vec3.new(0, -1, 0), tangent: math.Vec4.new(1, 0, 0, -1), uv: math.Vec2.new(0.5, 2.0) } }
+    let p = gfx.pack_vertices(v)
+    assert(p.length == 1)
+    assert(p[0].ny == -32767 && p[0].nx == 0)
+    assert(p[0].tx == 127 && p[0].ts == -127)
+    assert(p[0].v == 2.0)
+}
+
+test "HUD atlas has every glyph and sprite" {
+    let r = gfx.load_hud_rects("assets/textures/hud.fnt") ! panic("no atlas")
+    assert(r.length == 104)
+    let a = r[('A' - 32).to(uint)]
+    assert(a.w > 8.0 && a.h > 8.0 && a.advance > 8.0)
+    each r as q : assert(q.x + q.w <= 1024.0 && q.y + q.h <= 1024.0)
+}
+
+test "WAV parser rejects broken files and reads samples" {
+    assert(!isset(audio.Sample.parse("not a wav file".view())))
+    let s = audio.Sample.load("assets/sounds/hit_0.wav") ?? panic("missing sound")
+    assert(s.channels == 2 && s.frames > 1000)
+    let peak: f32 = 0.0
+    let i: uint = 0
+    while i < s.frames {
+        peak = math.maxf(peak, math.absf(s.at(i, 0)))
+        i++
+    }
+    assert(peak > 0.4 && peak <= 1.0)
+}
+
+test "every sound effect has samples, and the mixer never clips" {
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let kind: int = 0
+    while kind < audio.SFX_COUNT {
+        assert(sfx.sample_count(kind) > 0)
+        kind++
+    }
+    // Everything at once, far louder than the game ever gets
+    kind = 0
+    while kind < audio.SFX_COUNT {
+        sfx.play(kind, 1.0)
+        kind++
+    }
+    sfx.set_loop(audio.LOOP_REACTOR, 1.0)
+    let loudest: f32 = 0.0
+    let n: int = 0
+    while n < 200 {
+        let peak = sfx.mix_chunk()
+        assert(peak <= 1.0)
+        loudest = math.maxf(loudest, peak)
+        n++
+    }
+    assert(loudest > 0.5)
+}
+
+test "the game starts at half volume" {
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    assert(sfx.master == 0.5)
+    let peaks = Array[f32]{}
+    each Array[f32]{ 0.5, 1.0 } as volume {
+        sfx.master = volume
+        sfx.play(audio.SFX_RESPAWN, 0.5, 0.0, 1.0, 0.0)
+        let peak: f32 = 0.0
+        let n: int = 0
+        while n < 300 {
+            peak = math.maxf(peak, sfx.mix_chunk())
+            n++
+        }
+        peaks.append(peak)
+    }
+    assert(peaks[0] > 0.05 && math.absf(peaks[1] / peaks[0] - 2.0) < 0.05)
+}
+
+test "collision world: floor, ramp, props and jump pads" {
+    let pads = Array[world.JumpPad]{}
+    let c = world.build_collision(pads)
+    assert(pads.length == 4)
+    let bvh = math.Bvh.build(c.tris)
+    let down = math.Vec3.new(0, -1, 0)
+    assert(math.absf(bvh.raycast(math.Vec3.new(0, 3, 16.5), down, 10.0).pos.y) < 0.001)
+    let ramp = bvh.raycast(math.Vec3.new(10.35, 9, 0), down, 20.0)
+    assert(ramp.hit && math.absf(ramp.pos.y - 2.1) < 0.02)
+    // Nothing stands where the statues used to be
+    each Array[math.Vec2]{ math.Vec2.new(-8, -13.2), math.Vec2.new(8, -13.2), math.Vec2.new(-8, 13.2), math.Vec2.new(8, 13.2), math.Vec2.new(-13.2, -6), math.Vec2.new(13.2, 6) } as p {
+        assert(math.absf(bvh.raycast(math.Vec3.new(p.x, 3.4, p.y), down, 10.0).pos.y) < 0.001)
+    }
+    // Gallery columns are solid
+    assert(bvh.raycast(math.Vec3.new(6.75, 1, 12), math.Vec3.new(0, 0, 1), 10.0).t < 4.0)
+}
+
+test "a sideways dodge keeps forward and backward speed" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let dt: f32 = 1.0 / 120.0
+    // Hold W or S, then double-tap A or D like a player does: tap, release, tap
+    each Array[bool]{ true, false } as ahead {
+        each Array[bool]{ true, false } as left {
+            let g = game.Game.create()
+            g.you.pos = math.Vec3.new(-18.0, 0.0, 0.0)
+            g.you.yaw = 0.0
+            let sign: f32 = ahead ? -1.0 : 1.0
+            let n: int = 0
+            while n < 75 {
+                let tapped = (n >= 40 && n < 48) || n >= 56
+                let input = game.InputState { forward: ahead, back: !ahead, left: left && tapped, right: !left && tapped }
+                if n == 56 : input.tap_dir = left ? 2 : 3
+                g.move_fighter(g.you, dt, input, bvh, pads, sfx)
+                if n == 56 {
+                    assert(math.absf(g.you.vel.x) > 16.0)
+                    assert(g.you.vel.z * sign > 10.0)
+                }
+                n++
+            }
+            assert(g.you.vel.z * sign > 10.0)
+        }
+    }
+}
+
+test "every jump pad lands the player on the gallery" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    each pads as pad {
+        // Dropped in the middle, and running onto each edge at full speed
+        each Array[math.Vec2]{ math.Vec2.new(0, 0), math.Vec2.new(1.3, 0), math.Vec2.new(-1.3, 0), math.Vec2.new(0, 1.3), math.Vec2.new(0, -1.3) } as off {
+            let g = game.Game.create()
+            g.you.pos = pad.pos.add(math.Vec3.new(off.x, 0.3, off.y))
+            g.you.vel = math.Vec3.new(-off.x * 7.0, 0, -off.y * 7.0)
+            let top: f32 = 0.0
+            let n: int = 0
+            while n < 300 {
+                g.move_fighter(g.you, 1.0 / 120.0, game.InputState {}, bvh, pads, sfx)
+                top = math.maxf(top, g.you.pos.y)
+                n++
+            }
+            assert(g.you.on_ground)
+            assert(math.absf(g.you.pos.y - 4.2) < 0.1)
+        }
+    }
+}
+
+test "railings stop players at any frame rate, but not a jump over them or a shot between the bars" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    // x, z and the outward direction for one spot at each of the 12 railings
+    each Array[f32]{ -1.0, 1.0 } as s {
+        each Array[f32]{ -1.0, 1.0 } as e {
+            each Array[int]{ 0, 1, 2 } as side {
+                let start = math.Vec3.new(e * 1.5, 4.25, s * 11.7)
+                let dir = math.Vec3.new(e, 0, 0)
+                let line: f32 = 3.1
+                if side == 0 {
+                    start = math.Vec3.new(e * 7.3, 4.35, s * 16.5)
+                    dir = math.Vec3.new(0, 0, -s)
+                    line = 14.5
+                } else if side == 1 {
+                    start = math.Vec3.new(s * 16.5, 4.35, e * 7.3)
+                    dir = math.Vec3.new(-s, 0, 0)
+                    line = 14.5
+                }
+                each Array[f32]{ 1.0 / 240.0, 1.0 / 144.0, 1.0 / 60.0, 1.0 / 30.0, 1.0 / 20.0 } as dt {
+                    each Array[int]{ 0, 1, 2, 3, 4, 5, 6, 7 } as run {
+                        let jump = run == 0
+                        let g = game.Game.create()
+                        g.you.pos = start.sub(dir.scale(run.to(f32) * 0.07))
+                        // yaw that faces `dir`
+                        g.you.yaw = dir.z < -0.5 ? 0.0 : (dir.z > 0.5 ? math.PI.to(f32) : (dir.x > 0.5 ? -1.5708 : 1.5708))
+                        // Stand still first, then run at the railing and jump or dodge just before it
+                        let time: f32 = 0.0
+                        let acted = false
+                        while time < 1.8 {
+                            let input = game.InputState { forward: time > 0.4 }
+                            let gap = side == 0 ? g.you.pos.z * s - line : (side == 1 ? g.you.pos.x * s - line : line - g.you.pos.x * e)
+                            if !acted && time > 0.4 && gap < 1.3 {
+                                acted = true
+                                if jump : input.jump_pressed = true
+                                else : input.tap_dir = 0
+                            }
+                            g.move_fighter(g.you, dt, input, bvh, pads, sfx)
+                            time += dt
+                        }
+                        let along = side == 0 ? g.you.pos.z * s : (side == 1 ? g.you.pos.x * s : g.you.pos.x * e)
+                        let crossed = side == 2 ? along > line : along < line
+                        assert(crossed == jump)
+                    }
+                }
+                // Between the middle and top bar, next to a post
+                let eye = start.add(math.Vec3.new(0, 4.2 + (side == 2 ? 0.82 : 0.92) - start.y, 0))
+                if side != 2 : eye = eye.add(side == 0 ? math.Vec3.new(0.3, 0, 0) : math.Vec3.new(0, 0, 0.3))
+                assert(!bvh.raycast(eye, dir, 3.0).hit)
+                assert(bvh.raycast(eye.add(math.Vec3.new(0, 0.2, 0)), dir, 3.0).hit)
+            }
+        }
+    }
+}
+
+test "the ramps still carry a running player up to the gallery" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    each Array[f32]{ 1.0 / 240.0, 1.0 / 144.0, 1.0 / 60.0, 1.0 / 30.0, 1.0 / 20.0 } as dt : each Array[f32]{ -2.0, -0.7, 0.0, 0.5, 1.8 } as z {
+        let g = game.Game.create()
+        g.you.pos = math.Vec3.new(5.4, 0.1, z)
+        g.you.yaw = -1.5708
+        let time: f32 = 0.0
+        while time < 1.6 {
+            g.move_fighter(g.you, dt, game.InputState { forward: true }, bvh, pads, sfx)
+            time += dt
+        }
+        assert(g.you.pos.x > 15.0 && math.absf(g.you.pos.y - 4.2) < 0.1)
+    }
+    // Also from a standstill anywhere on the ramp, straight or at an angle, and from the balconies onto the galleries
+    each Array[f32]{ 1.0 / 240.0, 1.0 / 60.0, 1.0 / 30.0 } as dt : each Array[f32]{ 12.6, 13.0, 13.3, 13.5, 13.7, 13.9, 14.1 } as x : each Array[f32]{ -0.6, 0.0, 0.6 } as turn : each Array[f32]{ -1.0, 1.0 } as s {
+        let g = game.Game.create()
+        g.you.pos = math.Vec3.new(s * x, (x - 6.2) * 0.506 + 0.1, 0)
+        g.you.yaw = s * -1.5708 + turn
+        let top: f32 = 0.0
+        let time: f32 = 0.0
+        while time < 1.4 {
+            g.move_fighter(g.you, dt, game.InputState { forward: time > 0.3 && time < 0.8 }, bvh, pads, sfx)
+            top = math.maxf(top, g.you.pos.y)
+            time += dt
+        }
+        assert(g.you.pos.x * s > 15.2 && math.absf(g.you.pos.y - 4.2) < 0.05)
+        assert(top < 4.55)   // carried over the top by the run, not bumped up
+    }
+    each Array[f32]{ -1.0, 1.0 } as s {
+        let g = game.Game.create()
+        g.you.pos = math.Vec3.new(0, 4.25, s * 13.6)
+        g.you.yaw = s > 0.0 ? math.PI.to(f32) : 0.0
+        let n: int = 0
+        while n < 60 {
+            g.move_fighter(g.you, 1.0 / 60.0, game.InputState { forward: n > 20 }, bvh, pads, sfx)
+            assert(n < 20 || g.you.pos.y < 4.25)
+            n++
+        }
+        assert(g.you.pos.z * s > 16.0)
+    }
+}
+
+test "nobody gets out through the windows or over the walls, and shots hit the glass" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let k: int = 0
+    while k < 16 {
+        let a = k.to(f32) * 0.3927
+        let dir = math.Vec3.new(-math.sinf(a), 0, -math.cosf(a))
+        // Jump at the outer wall from the gallery, thrown at the windows, and thrown over the top
+        each Array[f32]{ 0.0, 14.0, 26.0 } as lift : each Array[f32]{ 1.0 / 144.0, 1.0 / 20.0 } as dt {
+            let g = game.Game.create()
+            g.you.pos = math.Vec3.new(0, 5.0, 0).add(dir.scale(14.0))
+            g.you.yaw = a
+            g.you.vel = dir.scale(lift * 1.5).add(math.Vec3.new(0, lift, 0))
+            let time: f32 = 0.0
+            while time < 4.0 {
+                g.move_fighter(g.you, dt, game.InputState { forward: true, jump_pressed: g.you.on_ground }, bvh, pads, sfx)
+                assert(math.absf(g.you.pos.x) < world.OUTER_FACE && math.absf(g.you.pos.z) < world.OUTER_FACE && g.you.pos.y > -1.2)
+                time += dt
+            }
+        }
+        k++
+    }
+    // Straight at the middle of each of the 16 windows, at three heights
+    each Array[f32]{ -15.75, -5.25, 5.25, 15.75 } as c : each Array[f32]{ 6.0, 8.0, 10.5 } as y : each Array[f32]{ -1.0, 1.0 } as s {
+        assert(bvh.raycast(math.Vec3.new(c, y, s * 19.0), math.Vec3.new(0, 0, s), 5.0).hit)
+        assert(bvh.raycast(math.Vec3.new(s * 19.0, y, c), math.Vec3.new(s, 0, 0), 5.0).hit)
+    }
+}
+
+test "after an orb the beam is ready early enough for a close combo, and beams alone stay slow" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let dt: f32 = 1.0 / 120.0
+    // One right click, then hold left until the beam goes off
+    let g = game.Game.create()
+    g.you.pos = math.Vec3.new(-6.0, 0.0, 14.0)
+    g.you.yaw = 0.0
+    g.update_weapon(g.you, dt, game.InputState { fire_secondary: true }, bvh, sfx)
+    assert(g.projectiles.length == 1)
+    let n: int = 0
+    let dist: f32 = 0.0
+    while g.projectiles.length > 0 && n < 200 {
+        let orb = g.projectiles.get(0) ! break
+        orb.pos = orb.pos.add(orb.vel.scale(dt))
+        dist = orb.pos.sub(g.you.eye_pos()).length()
+        g.update_weapon(g.you, dt, game.InputState { fire_primary: true }, bvh, sfx)
+        n++
+    }
+    assert(g.projectiles.length == 0)
+    assert(dist > 3.0 && dist < 6.5)
+    // The combo beam costs a full beam delay, and so does every beam after it
+    each Array[int]{ 1, 2 } as round {
+        let wait: f32 = 0.0
+        g.you.recoil = 0.0
+        while g.you.recoil == 0.0 && wait < 2.0 {
+            g.update_weapon(g.you, dt, game.InputState { fire_primary: true }, bvh, sfx)
+            wait += dt
+        }
+        assert(math.absf(wait - 0.84) < 0.03)
+    }
+    // Holding right click still fires orbs one second apart
+    let o = game.Game.create()
+    let t: f32 = 0.0
+    while t < 2.5 {
+        o.update_weapon(o.you, dt, game.InputState { fire_secondary: true }, bvh, sfx)
+        t += dt
+    }
+    assert(o.projectiles.length == 3)
+    // Switching weapons right after an orb gives no free shot
+    let w = game.Game.create()
+    w.update_weapon(w.you, dt, game.InputState { fire_secondary: true }, bvh, sfx)
+    w.update_weapon(w.you, dt, game.InputState { weapon_req: game.WEAPON_ROCKET, fire_primary: true }, bvh, sfx)
+    w.update_weapon(w.you, dt, game.InputState { fire_primary: true }, bvh, sfx)
+    assert(w.projectiles.length == 1)
+}
+
+test "the flak cannon fires as fast as the rocket launcher" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let waits = Array[int]{}
+    each Array[int]{ 1, 2 } as weapon {
+        let g = game.Game.create()
+        g.you.weapon = weapon
+        g.update_weapon(g.you, 0.01, game.InputState { fire_primary: true }, bvh, sfx)
+        let shots = g.projectiles.length
+        let n: int = 0
+        while g.projectiles.length == shots && n < 300 {
+            g.update_weapon(g.you, 0.01, game.InputState { fire_primary: true }, bvh, sfx)
+            n++
+        }
+        waits.append(n)
+    }
+    assert(waits[0] == waits[1] && waits[0] > 78 && waits[0] < 84)
+}
+
+struct Bout {
+    hurt: f32 (0)        // damage the player took per minute
+    deaths: int (0)
+    still: f32 (0)       // longest time the bot stayed within 1 m while the player lived out of its sight
+    shots: [int x 3] ({ 0, 0, 0 })
+    dodges: int (0)
+    low: f32 (0)         // time the bot spent in the reactor pit
+}
+
+// A match against a scripted player who never shoots. style 0 = stands still, 1 = strafes, 2 = runs laps
+fn bout(at: math.Vec3, style: int, seconds: f32, seed: u32, bvh: math.Bvh, pads: Array[world.JumpPad], sfx: audio.SoundEngine) Bout {
+    let g = game.Game.create()
+    g.rng = seed
+    g.you.pos = at
+    let r = Bout {}
+    let t: f32 = 0.0
+    let dt: f32 = 1.0 / 60.0
+    let anchor = g.bot.pos
+    let since: f32 = 0.0
+    while t < seconds {
+        let input = game.InputState {}
+        if style == 1 {
+            let left = (t / 0.55).to(int) % 2 == 0
+            input.left = left
+            input.right = !left
+            g.you.yaw = math.atan2f(g.you.pos.x - g.bot.pos.x, g.you.pos.z - g.bot.pos.z)
+        } else if style == 2 {
+            input.forward = true
+            g.you.yaw = t * 0.75
+        }
+        let cd = g.bot.fire_cd
+        let dodge = g.bot.dodge_cd
+        let before = g.you.health
+        let was = g.you.dead_t
+        g.update(dt, input, bvh, pads, sfx)
+        if g.bot.fire_cd > cd + 0.4 : r.shots[g.bot.weapon.to(uint)]++
+        if g.bot.dodge_cd > dodge : r.dodges++
+        if was <= 0.0 && g.you.health < before : r.hurt += before - g.you.health
+        if was <= 0.0 && g.you.dead_t > 0.0 : r.deaths++
+        if was > 0.0 && g.you.dead_t <= 0.0 && style != 2 : g.you.pos = at
+        let b = g.bot.pos
+        assert(math.absf(b.x) < world.OUTER_FACE && math.absf(b.z) < world.OUTER_FACE && b.y > -1.2)
+        if b.y < -0.4 : r.low += dt
+        if b.sub(anchor).length() > 1.0 || g.you.dead_t > 0.0 || g.brain.seen_t > 0.0 {
+            anchor = b
+            since = 0.0
+        }
+        since += dt
+        r.still = math.maxf(r.still, since)
+        t += dt
+    }
+    r.hurt *= 60.0 / seconds
+    return r
+}
+
+test "the bot can walk everywhere a player can" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let nav = game.Nav.build(bvh, pads)
+    println("%{nav.nodes.length} spots")
+    assert(nav.nodes.length > 1200)
+    let points = game.Game.spawn_points()
+    // Galleries, balconies, a pad's landing and the middle of the courtyard too
+    each Array[math.Vec3]{ math.Vec3.new(18, 4.2, 0), math.Vec3.new(-18, 4.2, 9), math.Vec3.new(0, 4.2, 18), math.Vec3.new(0, 4.2, -11), math.Vec3.new(6, 0, 3) } as p : points.append(p)
+    each points as a : each points as b {
+        let i = nav.nearest(a)
+        let j = nav.nearest(b)
+        assert((nav.nodes.get(i) ! math.Vec3.zero()).sub(a).length() < 1.2)
+        assert(i == j || nav.path(i, j).length > 0)
+    }
+}
+
+// Three matches that `make test` runs side by side; the name after "match" picks the player's behaviour
+fn matches(style: int) {
+    let only = core.getenv("MATCH") ! ""
+    if only != "" && only != "%{style}" : return
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let total: f32 = 0.0
+    let used: [int x 3] = { 0, 0, 0 }
+    let seed: u32 = 77
+    each Array[math.Vec3]{ math.Vec3.new(-6.0, 0.05, 6.0), math.Vec3.new(18.0, 4.25, 8.0), math.Vec3.new(0.0, 4.25, 11.5), math.Vec3.new(-18.5, 0.05, -18.5) } as p {
+        seed += 1013
+        let r = bout(p, style, 40.0, seed, bvh, pads, sfx)
+        println("%{r.hurt:.0f} damage a minute, %{r.deaths} kills, shots %{r.shots[0]}/%{r.shots[1]}/%{r.shots[2]}, %{r.dodges} dodges, idle at most %{r.still:.1f} s, in the pit %{r.low:.1f} s")
+        total += r.hurt / 4.0
+        assert(r.deaths >= 1 && r.still < 5.0 && r.low < 4.0 && r.dodges > 3)
+        let w: uint = 0
+        while w < 3 {
+            used[w] += r.shots[w]
+            w++
+        }
+    }
+    println("average damage a minute: %{total:.0f}")
+    assert(used[0] > 5 && used[1] > 5 && used[2] > 3)
+}
+
+test "match: the bot beats a player who stands still" {
+    matches(0)
+}
+
+test "match: the bot beats a strafing player" {
+    matches(1)
+}
+
+test "match: the bot beats a player running laps" {
+    matches(2)
+}
+
+test "both fighters deal and take the same damage, and nobody hurts themselves" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let results = Array[f32]{}
+    each Array[bool]{ true, false } as you_shoot : each Array[int]{ 0, 1 } as weapon {
+        let g = game.Game.create()
+        g.bot_on = false
+        let a = you_shoot ? g.you : g.bot
+        let v = you_shoot ? g.bot : g.you
+        a.pos = math.Vec3.new(-8.0, 0.05, 8.0)
+        a.yaw = 0.0
+        a.pitch = weapon == 1 ? -0.10 : -0.03
+        a.weapon = weapon
+        v.pos = math.Vec3.new(-8.0, 0.05, 1.0)
+        v.grace_t = 0.0
+        g.update_weapon(a, 0.01, game.InputState { fire_primary: true }, bvh, sfx)
+        let n: int = 0
+        while n < 40 {
+            g.update(1.0 / 60.0, game.InputState {}, bvh, pads, sfx)
+            n++
+        }
+        assert(a.health == 100.0)
+        results.append(100.0 - v.health)
+        assert(v.health < 60.0)
+    }
+    assert(math.absf(results[0] - results[2]) < 0.01 && math.absf(results[1] - results[3]) < 0.01)
+    // A wall in between swallows the blast; the shooter's own rocket only pushes
+    let g = game.Game.create()
+    g.bot_on = false
+    g.bot.grace_t = 0.0
+    g.bot.pos = math.Vec3.new(0.0, 0.05, 11.5)
+    g.you.pos = math.Vec3.new(0.0, 0.05, 8.6)
+    g.trigger_explosion(math.Vec3.new(0, 0.3, 9.3), math.Vec3.new(0, 0, -1), 6.8, 90.0, 12.5, g.you, bvh, sfx)
+    assert(g.bot.health == 100.0 && g.you.health == 100.0 && g.you.vel.length() > 3.0)
+}
+
+test "dying: no acting while dead, the frag counts, and both come back whole and away from each other" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    let dt: f32 = 1.0 / 60.0
+    each Array[bool]{ true, false } as human {
+        let g = game.Game.create()
+        g.bot_on = false
+        g.bot.grace_t = 0.0
+        let v = human ? g.you : g.bot
+        let by = human ? g.bot : g.you
+        g.damage(v, 60.0, by, sfx)
+        assert(v.health == 40.0 && v.alive())
+        g.damage(v, 60.0, by, sfx)
+        assert(v.health == 0.0 && !v.alive() && by.frags == 1 && v.frags == 0)
+        assert(g.gibs.length == (human ? 0 : 14))
+        let from = v.pos
+        let t: f32 = 0.0
+        while !v.alive() && t < 5.0 {
+            assert(human == false || g.projectiles.length == 0)
+            assert(math.absf(v.pos.x - from.x) + math.absf(v.pos.z - from.z) < 0.01)
+            g.update(dt, human ? game.InputState { forward: true, fire_primary: true, fire_secondary: true, jump_pressed: true, weapon_req: 1 } : game.InputState {}, bvh, pads, sfx)
+            t += dt
+        }
+        assert(math.absf(t - 2.5) < 0.05)
+        assert(v.health == 100.0 && v.pos.sub(by.pos).length() > 9.0)
+        // Safe for a moment after spawning, then health recharges after five quiet seconds, not sooner
+        g.damage(v, 50.0, by, sfx)
+        assert(v.health == 100.0)
+        v.grace_t = 0.0
+        g.damage(v, 50.0, by, sfx)
+        t = 0.0
+        while t < 4.8 {
+            g.update(dt, game.InputState {}, bvh, pads, sfx)
+            t += dt
+        }
+        assert(v.health == 50.0)
+        while t < 10.0 {
+            g.update(dt, game.InputState {}, bvh, pads, sfx)
+            t += dt
+        }
+        assert(v.health == 100.0 && g.gibs.length == 0)
+    }
+}
+
+test "spawn points are clear of the level" {
+    let pads = Array[world.JumpPad]{}
+    let bvh = math.Bvh.build(world.build_collision(pads).tris)
+    let sfx = audio.SoundEngine.create()
+    defer sfx.destroy()
+    each game.Game.spawn_points() as p {
+        let g = game.Game.create()
+        g.you.pos = p
+        let n: int = 0
+        while n < 60 {
+            g.move_fighter(g.you, 1.0 / 60.0, game.InputState {}, bvh, pads, sfx)
+            n++
+        }
+        assert(g.you.on_ground && math.absf(g.you.pos.y) < 0.05)
+        assert(math.absf(g.you.pos.x - p.x) + math.absf(g.you.pos.z - p.z) < 0.01)
+    }
+}
+
+test "the bot's hands and feet stay attached in every pose" {
+    let g = game.Game.create()
+    let f = g.bot
+    let k: int = 0
+    while k < 200 {
+        f.yaw = k.to(f32) * 0.37
+        f.pitch = math.sinf(k.to(f32) * 0.9) * 1.2
+        f.on_ground = k % 40 < 30
+        f.air_time = f.on_ground ? 0.0 : 0.3
+        f.vel = math.Vec3.new(math.cosf(k.to(f32) * 0.05), 0, math.sinf(k.to(f32) * 0.05)).scale((k % 50).to(f32) * 0.25)
+        game.animate(f, 0.03)
+        let pose = g.body_pose(f)
+        assert(pose.length == 13)
+        each pose as part, model {
+            each model.m as v : assert(v == v && math.absf(v) < 100.0)
+            let at = model.transform_point(math.Vec3.zero()).sub(f.pos)
+            assert(at.y > 0.02 && at.y < 1.85 && math.Vec3.new(at.x, 0, at.z).length() < 1.0)
+        }
+        k++
+    }
+}

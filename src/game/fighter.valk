@@ -1,0 +1,92 @@
+// Everything one combatant has. The player and the bot are both a Fighter, so they move, shoot and die by the same rules.
+
+use math
+
++ class Fighter {
+    + human: bool
+    + pos: math.Vec3 (.{})
+    + vel: math.Vec3 (.{})
+    + yaw: f32 (0.0)
+    + pitch: f32 (0.0)
+    + on_ground: bool (false)
+    + weapon: int (WEAPON_SHOCK)
+    + frags: int (0)
+    + health: f32 (MAX_HEALTH)
+    + dead_t: f32 (0.0)       // > 0 while dead, counts down to the respawn
+
+    fire_cd: f32 (0.0)
+    beam_early: f32 (0.0)     // left click may cut the cooldown short by this much, set after an orb
+    refire: f32 (1.0)         // length of the running cooldown, for the HUD
+    dodge_cd: f32 (0.0)
+    recoil: f32 (0.0)
+    bob_phase: f32 (0.0)
+    bob_amt: f32 (0.0)
+    switch_t: f32 (0.0)       // 1 -> 0 while a weapon is raised
+    muzzle_t: f32 (0.0)
+    muzzle_color: math.Vec3 (.{})
+    air_time: f32 (0.0)
+    unhurt_t: f32 (0.0)
+    grace_t: f32 (0.0)        // can't be hurt this long after spawning; ends with the first shot
+    hurt_t: f32 (0.0)         // 1 -> 0 while the damage indicator shows
+    hurt_from: math.Vec3 (.{})
+    hit_flash: f32 (0.0)
+
+    // Body animation, see body.valk
+    stride: f32 (0.0)
+    run_amt: f32 (0.0)
+    air_amt: f32 (0.0)
+    hip_yaw: f32 (0.0)
+    move_x: f32 (0.0)         // smoothed running direction, sideways and forward
+    move_z: f32 (1.0)
+
+    + fn alive() bool { return this.dead_t <= 0.0 }
+
+    // 0 while alive; goes to 1 as a dead player drops to the floor
+    fn fallen() f32 {
+        if this.dead_t <= 0.0 : return 0.0
+        let k = math.clampf((DEAD_TIME - this.dead_t) * 2.4, 0.0, 1.0)
+        return k * k
+    }
+
+    + fn eye_pos() math.Vec3 {
+        let bob_y = math.sinf(this.bob_phase * 2.0) * 0.038 * this.bob_amt
+        return math.Vec3.new(this.pos.x, this.pos.y + EYE_HEIGHT + bob_y - this.fallen() * 1.15, this.pos.z)
+    }
+
+    + fn chest() math.Vec3 { return this.pos.add(math.Vec3.new(0, 1.15, 0)) }
+
+    + fn forward_dir() math.Vec3 {
+        let cp = math.cosf(this.pitch)
+        return math.Vec3.new(-math.sinf(this.yaw) * cp, math.sinf(this.pitch), -math.cosf(this.yaw) * cp).normalized()
+    }
+
+    + fn right_dir() math.Vec3 {
+        return math.Vec3.new(math.cosf(this.yaw), 0.0, -math.sinf(this.yaw)).normalized()
+    }
+
+    /// Distance along the ray to where it passes through this fighter's capsule, or -1.
+    + fn ray_hit(origin: math.Vec3, dir: math.Vec3, max_t: f32, radius: f32) f32 {
+        if this.dead_t > 0.0 : return -1.0
+        let lo: f32 = this.pos.y + PLAYER_RADIUS
+        let hi: f32 = this.pos.y + PLAYER_HEIGHT - PLAYER_RADIUS
+        // Closest points between the ray and the upright axis, found by walking back and forth
+        let axis = math.Vec3.new(this.pos.x, (lo + hi) * 0.5, this.pos.z)
+        let t: f32 = 0.0
+        let i: int = 0
+        while i < 6 {
+            t = math.clampf(axis.sub(origin).dot(dir), 0.0, max_t)
+            axis.y = math.clampf(origin.y + dir.y * t, lo, hi)
+            i++
+        }
+        let reach: f32 = PLAYER_RADIUS + radius
+        let d2 = origin.add(dir.scale(t)).sub(axis).length_sq()
+        if d2 > reach * reach : return -1.0
+        return math.maxf(0.0, t - math.sqrtf(reach * reach - d2))
+    }
+
+    /// Distance from a point to the capsule's surface.
+    fn distance_to(p: math.Vec3) f32 {
+        let y = math.clampf(p.y, this.pos.y + PLAYER_RADIUS, this.pos.y + PLAYER_HEIGHT - PLAYER_RADIUS)
+        return math.maxf(0.0, p.sub(math.Vec3.new(this.pos.x, y, this.pos.z)).length() - PLAYER_RADIUS)
+    }
+}

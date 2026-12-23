@@ -1,0 +1,369 @@
+// The opponent's brain. It only presses the same buttons and turns the same view as a player; it gets no extra speed, damage or health.
+
+use math
+
+value AIM_ERROR (0.030)      // radians, grows with how fast the target crosses its view
+value REACTION (0.20)        // seconds before it acts on something new
+value TURN_RATE (11.0)       // radians per second at most
+
+class Brain {
+    seen_t: f32 (0.0)        // how long the enemy has been in view
+    lost_t: f32 (9.0)        // how long since it was
+    known: math.Vec3 (.{})   // where it thinks the enemy is
+    hear_t: f32 (0.0)
+    vel: math.Vec3 (.{})     // the enemy's speed as the bot perceives it, a little late
+    err_x: f32 (0.0)
+    err_y: f32 (0.0)
+    err_tx: f32 (0.0)
+    err_ty: f32 (0.0)
+    err_t: f32 (0.0)
+
+    path: Array[NavStep] (.{})
+    path_i: uint (0)
+    path_t: f32 (0.0)
+    goal: math.Vec3 (.{})
+    strafe: math.Vec3 (.{})
+    strafe_t: f32 (0.0)
+    dodge_t: f32 (0.8)
+    dodge_dir: math.Vec3 (.{})
+    dodge_now: f32 (0.0)     // counts down the reaction to an incoming shot
+    flee_t: f32 (0.0)
+    fled: bool (false)
+    flee_to: math.Vec3 (.{})
+    stuck_t: f32 (0.0)
+    stuck_at: math.Vec3 (.{})
+    free_t: f32 (0.0)        // wriggling loose
+
+    weapon_t: f32 (0.0)
+    secondary: bool (false)
+    last_cd: f32 (0.0)
+    combo_t: f32 (0.0)       // following its own orb to detonate it
+}
+
+fn wrap_angle(a: f32) f32 {
+    let r = a
+    while r > math.PI.to(f32) : r -= math.TAU.to(f32)
+    while r < -math.PI.to(f32) : r += math.TAU.to(f32)
+    return r
+}
+
+fn flat(v: math.Vec3) math.Vec3 { return math.Vec3.new(v.x, 0, v.z) }
+
+extend Game {
+    fn think(me: Fighter, foe: Fighter, dt: f32, bvh: math.Bvh, nav: Nav) InputState {
+        let b = this.brain
+        let input = InputState {}
+        let eye = me.eye_pos()
+        let visible = foe.alive() && (sees(bvh, eye, foe.chest()) || sees(bvh, eye, foe.eye_pos()))
+        if visible {
+            b.seen_t += dt
+            b.lost_t = 0.0
+            b.known = foe.pos
+        } else {
+            b.seen_t = 0.0
+            b.lost_t += dt
+            b.hear_t -= dt
+            if b.hear_t <= 0.0 && foe.alive() {   // footsteps and shots give you away now and then
+                b.hear_t = 1.2
+                b.known = foe.pos
+            }
+        }
+        b.vel = b.vel.lerp(foe.vel, math.minf(1.0, dt * 8.0))
+        let to_foe = b.known.sub(me.pos)
+        let dist = to_foe.length()
+
+        this.pick_weapon(me, b, dist, visible, dt, &input)
+        let go = this.pick_move(me, foe, b, visible, dist, dt, bvh, nav, &input)
+        this.aim_and_fire(me, foe, b, visible, go, dt, bvh, &input)
+
+        // World direction -> the four movement keys, seen from where it now looks
+        if go.length_sq() > 0.01 {
+            let g = go.normalized()
+            let f = g.dot(math.Vec3.new(-math.sinf(me.yaw), 0, -math.cosf(me.yaw)))
+            let r = g.dot(me.right_dir())
+            input.forward = f > 0.38
+            input.back = f < -0.38
+            input.right = r > 0.38
+            input.left = r < -0.38
+        }
+        return input
+    }
+
+    fn pick_weapon(me: Fighter, b: Brain, dist: f32, visible: bool, dt: f32, input: local mut &InputState) {
+        // A shot just left the barrel: decide what the next one will be
+        if me.fire_cd > b.last_cd + 0.3 {
+            let k = this.randf()
+            b.secondary = me.weapon == WEAPON_SHOCK ? (dist > 6.0 && dist < 24.0 && k < 0.42) : (me.weapon == WEAPON_ROCKET ? (dist < 15.0 && k < 0.30) : (dist > 7.0 && k < 0.65))
+        }
+        b.last_cd = me.fire_cd
+        b.weapon_t -= dt
+        if b.weapon_t > 0.0 || me.fire_cd > 0.0 || b.combo_t > 0.0 : return
+        b.weapon_t = 1.4 + this.randf() * 1.8
+        let k = this.randf()
+        let want = WEAPON_SHOCK
+        if dist < 7.0 : want = k < 0.65 ? WEAPON_FLAK : (k < 0.85 ? WEAPON_ROCKET : WEAPON_SHOCK)
+        else if dist < 15.0 : want = k < 0.45 ? WEAPON_ROCKET : (k < 0.85 ? WEAPON_SHOCK : WEAPON_FLAK)
+        else : want = k < 0.80 ? WEAPON_SHOCK : WEAPON_ROCKET
+        if want != me.weapon {
+            input.weapon_req = want.to(i32)
+            b.secondary = false
+        }
+    }
+
+    fn pick_move(me: Fighter, foe: Fighter, b: Brain, visible: bool, dist: f32, dt: f32, bvh: math.Bvh, nav: Nav, input: local mut &InputState) math.Vec3 {
+        // Down in the reactor pit: straight out, hopping
+        if me.pos.y < -0.3 {
+            input.jump_pressed = me.on_ground
+            let out = flat(me.pos)
+            return out.length() > 0.2 ? (math.absf(out.x) > math.absf(out.z) ? math.Vec3.new(out.x, 0, 0) : math.Vec3.new(0, 0, out.z)) : math.Vec3.new(1, 0, 0)
+        }
+        this.watch_shots(me, foe, b, visible, dt, nav, input)
+
+        // Badly hurt: break off once per life and recharge out of sight
+        b.flee_t -= dt
+        if !b.fled && me.health < 35.0 && foe.health > 45.0 && visible && b.seen_t > REACTION {
+            b.fled = true
+            if this.randf() < 0.6 && this.find_cover(me, foe, b, bvh, nav) : b.flee_t = 8.0
+        }
+        if me.health > 85.0 : b.flee_t = 0.0
+
+        let go = math.Vec3.zero()
+        if b.flee_t > 0.0 {
+            go = flat(b.flee_to.sub(me.pos)).length() > 1.0 ? this.follow(me, b, b.flee_to, dt, nav, input) : math.Vec3.zero()
+        } else {
+            let want: f32 = me.weapon == WEAPON_FLAK ? 5.0 : (me.weapon == WEAPON_ROCKET ? 9.0 : 13.0)
+            let level = math.absf(b.known.y - me.pos.y) < 2.5
+            if visible && dist < want + (level ? 7.0 : 3.0) : go = this.pick_strafe(me, b, dist, want, dt, nav, input)
+            else : go = this.follow(me, b, b.known, dt, nav, input)
+        }
+
+        // Not getting anywhere: hop and push sideways for a moment
+        b.stuck_t += dt
+        if b.stuck_t > 0.7 {
+            if go.length_sq() > 0.01 && me.on_ground && flat(me.pos.sub(b.stuck_at)).length() < 0.5 {
+                b.free_t = 0.45
+                let a = this.randf() * math.TAU.to(f32)
+                b.strafe = math.Vec3.new(math.cosf(a), 0, math.sinf(a))
+                b.path.clear()
+                input.jump_pressed = true
+            }
+            b.stuck_t = 0.0
+            b.stuck_at = me.pos
+        }
+        if b.free_t > 0.0 {
+            b.free_t -= dt
+            return b.strafe
+        }
+        return go
+    }
+
+    // Circles, closes in or backs off, always somewhere it can really run to
+    fn pick_strafe(me: Fighter, b: Brain, dist: f32, want: f32, dt: f32, nav: Nav, input: local mut &InputState) math.Vec3 {
+        b.strafe_t -= dt
+        b.dodge_t -= dt
+        let to = flat(b.known.sub(me.pos)).normalized()
+        if b.strafe_t <= 0.0 || (me.on_ground && !nav.straight(me.pos, me.pos.add(b.strafe.scale(1.2)))) {
+            b.strafe_t = 0.35 + this.randf() * 0.65
+            let best: f32 = -1.0e9
+            let pick = math.Vec3.zero()
+            let k: int = 0
+            while k < 8 {
+                let a = k.to(f32) * 0.7854
+                let d = math.Vec3.new(to.x * math.cosf(a) - to.z * math.sinf(a), 0, to.x * math.sinf(a) + to.z * math.cosf(a))
+                let run: f32 = nav.straight(me.pos, me.pos.add(d.scale(4.5))) ? 1.0 : (nav.straight(me.pos, me.pos.add(d.scale(2.0))) ? 0.35 : -2.0)
+                let ahead = d.dot(to)
+                let score = run + (1.0 - math.absf(ahead)) * 0.9 + ahead * math.clampf((dist - want) * 0.25, -1.0, 1.0) + this.randf() * 0.9
+                if score > best {
+                    best = score
+                    pick = d
+                }
+                k++
+            }
+            b.strafe = pick
+        }
+        if b.dodge_t <= 0.0 && me.on_ground && me.dodge_cd <= 0.0 {
+            b.dodge_t = 0.9 + this.randf() * 1.6
+            if nav.straight(me.pos, me.pos.add(b.strafe.scale(5.0))) : this.press_dodge(me, b.strafe, input)
+            else if this.randf() < 0.35 : input.jump_pressed = true
+        }
+        return b.strafe
+    }
+
+    // Sees a rocket, orb, shell or spread coming and sidesteps it, after a human reaction time
+    fn watch_shots(me: Fighter, foe: Fighter, b: Brain, visible: bool, dt: f32, nav: Nav, input: local mut &InputState) {
+        if b.dodge_now > 0.0 {
+            b.dodge_now -= dt
+            if b.dodge_now <= 0.0 && me.on_ground && me.dodge_cd <= 0.0 : this.press_dodge(me, b.dodge_dir, input)
+            return
+        }
+        if !visible || !me.on_ground || me.dodge_cd > 0.1 : return
+        each this.projectiles as pr {
+            if pr.owner.human == me.human || pr.judged : continue
+            let rel = me.chest().sub(pr.pos)
+            let speed = pr.vel.length()
+            let dir = pr.vel.scale(1.0 / math.maxf(speed, 0.1))
+            let along = rel.dot(dir)
+            if along < 0.0 || along / math.maxf(speed, 0.1) > 0.75 : continue
+            let miss = rel.sub(dir.scale(along))
+            if miss.length() > 2.4 : continue
+            pr.judged = true
+            if this.randf() > 0.80 : continue
+            let side = math.Vec3.new(-dir.z, 0, dir.x).normalized()
+            if miss.dot(side) < 0.0 : side = side.neg()
+            if !nav.straight(me.pos, me.pos.add(side.scale(3.5))) : side = side.neg()
+            if !nav.straight(me.pos, me.pos.add(side.scale(3.5))) : continue
+            b.dodge_dir = side
+            b.dodge_now = REACTION * (0.7 + 0.5 * this.randf())
+            return
+        }
+    }
+
+    // A dodge goes along one of the four keys: take the one closest to `dir`
+    fn press_dodge(me: Fighter, dir: math.Vec3, input: local mut &InputState) {
+        let f = dir.dot(math.Vec3.new(-math.sinf(me.yaw), 0, -math.cosf(me.yaw)))
+        let r = dir.dot(me.right_dir())
+        if math.absf(f) > math.absf(r) : input.tap_dir = f > 0.0 ? 0 : 1
+        else : input.tap_dir = r < 0.0 ? 2 : 3
+    }
+
+    fn find_cover(me: Fighter, foe: Fighter, b: Brain, bvh: math.Bvh, nav: Nav) bool {
+        let best: f32 = -1.0e9
+        let found = false
+        let i: int = 0
+        while i < 40 {
+            i++
+            let p = nav.nodes.get((this.randf() * nav.nodes.length.to(f32)).to(uint)) ! continue
+            let walk = p.sub(me.pos).length()
+            if walk < 4.0 || walk > 24.0 || sees(bvh, foe.eye_pos(), p.add(math.Vec3.new(0, 1.2, 0))) : continue
+            let score = p.sub(foe.pos).length() - walk * 0.8
+            if score > best {
+                best = score
+                b.flee_to = p
+                found = true
+            }
+        }
+        return found
+    }
+
+    // Runs along the way to `target`, cutting corners where the floor allows
+    fn follow(me: Fighter, b: Brain, target: math.Vec3, dt: f32, nav: Nav, input: local mut &InputState) math.Vec3 {
+        b.path_t -= dt
+        if me.on_ground && (b.path_t <= 0.0 || b.path_i >= b.path.length || b.goal.sub(target).length() > 4.0) {
+            b.path_t = 0.8
+            b.goal = target
+            b.path = nav.path(nav.nearest(me.pos), nav.nearest(target))
+            b.path_i = 0
+        }
+        while b.path_i < b.path.length {
+            let s = b.path.get(b.path_i) ! break
+            if flat(s.at.sub(me.pos)).length() > (s.kind == LINK_WALK ? 0.7 : 1.4) || math.absf(s.at.y - me.pos.y) > 1.2 : break
+            b.path_i++
+        }
+        let step = b.path.get(b.path_i) ! return flat(target.sub(me.pos)).length() > 1.0 ? flat(target.sub(me.pos)) : math.Vec3.zero()
+        if step.kind == LINK_JUMP && me.on_ground && me.pos.y > 4.0 {
+            // Run at the railing, take off just before it
+            let gap = (math.absf(step.at.x - me.pos.x) > math.absf(step.at.z - me.pos.z) ? math.absf(me.pos.x) : math.absf(me.pos.z)) - 14.5
+            if gap < 1.3 && gap > 0.0 : input.jump_pressed = true
+        }
+        if step.kind == LINK_WALK && me.on_ground {
+            let k = b.path_i + 1
+            while k < b.path.length && k < b.path_i + 12 {
+                let s = b.path.get(k) ! break
+                if s.kind != LINK_WALK || !nav.straight(me.pos, s.at) : break
+                step = s
+                k++
+            }
+            // Dodging forward is the fastest way to cover open ground
+            let run = flat(step.at.sub(me.pos))
+            b.dodge_t -= dt
+            if b.dodge_t <= 0.0 && me.dodge_cd <= 0.0 && run.length() > 7.0 {
+                b.dodge_t = 1.0 + this.randf() * 1.2
+                this.press_dodge(me, run.normalized(), input)
+            }
+        }
+        return flat(step.at.sub(me.pos))
+    }
+
+    fn aim_and_fire(me: Fighter, foe: Fighter, b: Brain, visible: bool, go: math.Vec3, dt: f32, bvh: math.Bvh, input: local mut &InputState) {
+        let eye = me.eye_pos()
+        let dist = math.maxf(b.known.sub(me.pos).length(), 0.5)
+        let aim = eye.add(go.length_sq() > 0.01 ? go.normalized().scale(8.0) : me.forward_dir().scale(8.0))
+        let hunting = visible && b.seen_t > REACTION * 0.5
+        let size: f32 = 0.5      // how far off a shot may go and still count
+        let orb: ?Projectile = null
+        b.combo_t -= dt
+        if b.combo_t > 0.0 {
+            each this.projectiles as pr {
+                if pr.kind == PROJ_SHOCK_ORB && pr.owner.human == me.human : orb = pr
+            }
+            if !isset(orb) && b.combo_t < 1.6 : b.combo_t = 0.0
+        }
+        if isset(orb) {
+            aim = orb.pos.add(orb.vel.scale(dt))
+            size = 0.45
+        } else if hunting {
+            // Where it believes the enemy is: a moment behind when they change direction
+            let at = foe.pos.sub(foe.vel.scale(0.12)).add(b.vel.scale(0.12))
+            let flight: f32 = 0.0
+            if me.weapon == WEAPON_ROCKET : flight = dist / 34.0
+            else if me.weapon == WEAPON_FLAK : flight = dist / (b.secondary ? 23.0 : 52.0)
+            else if b.secondary : flight = dist / 15.5
+            at = at.add(flat(b.vel).scale(flight))
+            if !foe.on_ground && flight > 0.0 : at.y = math.maxf(0.0, at.y + b.vel.y * flight - 0.5 * GRAVITY * flight * flight)
+            aim = at.add(math.Vec3.new(0, 1.05, 0))
+            // Rockets go for the floor at your feet
+            if me.weapon == WEAPON_ROCKET && foe.on_ground && me.pos.y > foe.pos.y - 0.5 && sees(bvh, eye, at.add(math.Vec3.new(0, 0.25, 0))) : aim.y = at.y + 0.15
+            // Shells are lobbed
+            if me.weapon == WEAPON_FLAK && b.secondary : aim.y += 0.5 * 17.5 * flight * flight - 4.5 * flight
+        } else if b.lost_t < 1.5 {
+            aim = b.known.add(math.Vec3.new(0, 1.1, 0))   // keep the corner covered
+        }
+
+        // The error wanders; fast crossing targets are harder, a longer look helps
+        b.err_t -= dt
+        if b.err_t <= 0.0 {
+            b.err_t = 0.12 + this.randf() * 0.16
+            let cross = flat(foe.vel).length() / dist
+            let k: f32 = AIM_ERROR * (1.0 + math.minf(1.2, cross)) * (1.5 - math.minf(0.8, b.seen_t * 0.5))
+            b.err_tx = this.rand_signed() * k
+            b.err_ty = this.rand_signed() * k * 0.6
+        }
+        b.err_x = math.lerpf(b.err_x, b.err_tx, math.minf(1.0, dt * 12.0))
+        b.err_y = math.lerpf(b.err_y, b.err_ty, math.minf(1.0, dt * 12.0))
+
+        let d = aim.sub(eye)
+        let want_yaw = math.atan2f(-d.x, -d.z)
+        let want_pitch = math.atan2f(d.y, flat(d).length())
+        let ex: f32 = isset(orb) ? b.err_x * 0.5 : b.err_x
+        let turn = wrap_angle(want_yaw + ex - me.yaw)
+        me.yaw = wrap_angle(me.yaw + math.clampf(turn * math.minf(1.0, dt * 16.0), -TURN_RATE * dt, TURN_RATE * dt))
+        let nod = want_pitch + (hunting ? b.err_y : 0.0) - me.pitch
+        me.pitch = math.clampf(me.pitch + math.clampf(nod * math.minf(1.0, dt * 16.0), -TURN_RATE * dt, TURN_RATE * dt), -1.48, 1.48)
+
+        let off = math.absf(wrap_angle(want_yaw - me.yaw)) + math.absf(want_pitch - me.pitch)
+        let on_target = off < math.atan2f(size, d.length()) + 0.012
+        if isset(orb) {
+            // Detonate next to the enemy, at the latest when the orb starts to fly past
+            let gap = foe.distance_to(orb.pos)
+            let closing = foe.chest().sub(orb.pos).dot(orb.vel.sub(foe.vel)) > 0.0
+            if on_target && foe.alive() && (gap < 1.6 || (!closing && gap < 5.0)) {
+                input.fire_primary = true
+                b.combo_t = 0.0
+            } else if !closing {
+                b.combo_t = 0.0
+            }
+            return
+        }
+        if b.combo_t > 0.0 : return
+        let fresh = visible && b.seen_t > REACTION
+        // A rocket or shell into the corner you just disappeared behind
+        let spam = !visible && b.lost_t < 0.5 && b.lost_t > 0.05 && me.weapon != WEAPON_SHOCK && foe.alive()
+        if !on_target || foe.grace_t > 0.4 || !(fresh || spam) : return
+        if b.secondary {
+            input.fire_secondary = true
+            if me.weapon == WEAPON_SHOCK && me.fire_cd <= dt : b.combo_t = 2.0
+        } else {
+            input.fire_primary = true
+        }
+    }
+}

@@ -1,0 +1,190 @@
+// UT3-style HUD: slanted plates, glyph atlas text, weapon bar, crosshairs. Shows only state the game really has.
+
+use math
+use gfx
+
+// Sprites after the 95 glyphs in textures/hud.tex
+value SPR_SOLID (95)
+value SPR_CROSSHAIR (96)   // + weapon
+value SPR_HITMARKER (99)
+value SPR_SKULL (100)
+value SPR_WEAPON (101)     // + weapon
+
+value ALIGN_LEFT (0)
+value ALIGN_CENTER (1)
+value ALIGN_RIGHT (2)
+
+/// Draws in a 1080-line space with the origin in the screen center, y down.
+class HudPainter {
+    scene: gfx.FrameScene
+    kx: f32
+    ky: f32
+    half_w: f32
+
+    fn quad(x0: f32, y0: f32, x1: f32, y1: f32, skew: f32, sprite: int, c: math.Vec4) {
+        let r = this.scene.hud_rects.get(sprite.to(uint)) ! return
+        let p: [math.Vec2 x 4] = {
+            math.Vec2.new((x0 + skew) * this.kx, -y0 * this.ky)
+            math.Vec2.new((x1 + skew) * this.kx, -y0 * this.ky)
+            math.Vec2.new(x1 * this.kx, -y1 * this.ky)
+            math.Vec2.new(x0 * this.kx, -y1 * this.ky)
+        }
+        // The solid sprite is sampled inside its edge so plates stay crisp
+        let e: f32 = sprite == SPR_SOLID ? 2.5 : 0.0
+        this.scene.add_hud_quad(p, r.x + e, r.y + e, r.x + r.w - e, r.y + r.h - e, c)
+    }
+
+    /// Slanted dark plate with a bright edge line.
+    fn plate(x0: f32, y0: f32, x1: f32, y1: f32, skew: f32, edge: math.Vec4) {
+        this.quad(x0, y0, x1, y1, skew, SPR_SOLID, math.Vec4.new(0.012 + edge.x * 0.10, 0.018 + edge.y * 0.10, 0.028 + edge.z * 0.10, 0.70))
+        this.quad(x0 + 3.0, y0 + 3.0, x1 - 3.0, y0 + (y1 - y0) * 0.46, skew * 0.5, SPR_SOLID, math.Vec4.new(0.35, 0.48, 0.65, 0.07))
+        this.quad(x0, y1 - 3.0, x1, y1, 0.0, SPR_SOLID, edge)
+    }
+
+    fn sprite(cx: f32, cy: f32, size: f32, sprite: int, c: math.Vec4) {
+        this.quad(cx - size * 0.5, cy - size * 0.5, cx + size * 0.5, cy + size * 0.5, 0.0, sprite, c)
+    }
+
+    /// Curved bar around the crosshair, centered on `angle` (0 = up, clockwise).
+    fn arc(angle: f32, half: f32, radius: f32, thick: f32, c: math.Vec4) {
+        let r = this.scene.hud_rects.get(SPR_SOLID) ! return
+        let n: int = 10
+        let i: int = 0
+        while i < n {
+            let u = i.to(f32) / n.to(f32) * 2.0 - 1.0
+            let v = (i + 1).to(f32) / n.to(f32) * 2.0 - 1.0
+            let a0 = angle + u * half
+            let a1 = angle + v * half
+            let w0 = thick * (1.0 - math.absf(u) * 0.75)
+            let w1 = thick * (1.0 - math.absf(v) * 0.75)
+            let p: [math.Vec2 x 4] = {
+                math.Vec2.new(math.sinf(a0) * (radius + w0) * this.kx, math.cosf(a0) * (radius + w0) * this.ky)
+                math.Vec2.new(math.sinf(a1) * (radius + w1) * this.kx, math.cosf(a1) * (radius + w1) * this.ky)
+                math.Vec2.new(math.sinf(a1) * radius * this.kx, math.cosf(a1) * radius * this.ky)
+                math.Vec2.new(math.sinf(a0) * radius * this.kx, math.cosf(a0) * radius * this.ky)
+            }
+            this.scene.add_hud_quad(p, r.x + 2.5, r.y + 2.5, r.x + r.w - 2.5, r.y + r.h - 2.5, c)
+            i++
+        }
+    }
+
+    fn text(s: String, x: f32, base_y: f32, size: f32, align: int, c: math.Vec4) {
+        let k = size / 56.0
+        let w: f32 = 0.0
+        let i: uint = 0
+        while i < s.length {
+            w += this.glyph(s.get(i)).advance * k
+            i++
+        }
+        let pen = align == ALIGN_LEFT ? x : (align == ALIGN_RIGHT ? x - w : x - w * 0.5)
+        let shadow = math.Vec4.new(0, 0, 0, c.w * 0.6)
+        i = 0
+        while i < s.length {
+            let ch = s.get(i)
+            let g = this.glyph(ch)
+            if ch != ' ' {
+                let idx = ch.to(int) - 32
+                let x0 = pen + g.ox * k
+                let y0 = base_y + g.oy * k
+                this.quad(x0 + 2.0, y0 + 2.0, x0 + g.w * k + 2.0, y0 + g.h * k + 2.0, 0.0, idx, shadow)
+                this.quad(x0, y0, x0 + g.w * k, y0 + g.h * k, 0.0, idx, c)
+            }
+            pen += g.advance * k
+            i++
+        }
+    }
+
+    fn glyph(ch: u8) gfx.HudRect {
+        let i: uint = ch >= 32 && ch < 127 ? (ch - 32).to(uint) : 0
+        return this.scene.hud_rects.get(i) ! gfx.HudRect {}
+    }
+}
+
+fn weapon_color(w: int, a: f32) math.Vec4 {
+    if w == WEAPON_SHOCK : return math.Vec4.new(0.72, 0.52, 1.0, a)
+    if w == WEAPON_ROCKET : return math.Vec4.new(1.0, 0.42, 0.26, a)
+    return math.Vec4.new(1.0, 0.76, 0.26, a)
+}
+
+fn two_digits(v: int) String { return v < 10 ? "0%{v}" : "%{v}" }
+
+extend Game {
+    fn build_hud(scene: gfx.FrameScene, aspect: f32) {
+        let h = HudPainter { scene: scene, kx: 1.0 / (540.0 * aspect), ky: 1.0 / 540.0, half_w: 540.0 * aspect }
+        let white = math.Vec4.new(0.92, 0.96, 1.0, 0.95)
+        let dim = math.Vec4.new(0.62, 0.72, 0.85, 0.80)
+        let accent = weapon_color(this.you.weapon, 0.95)
+
+        if this.you.dead_t > 0.0 {
+            h.plate(-250, -70, 250, 62, 0, math.Vec4.new(1.0, 0.24, 0.16, 0.95))
+            h.text("FRAGGED", 0, 0, 64, ALIGN_CENTER, white)
+            h.text("RESPAWN IN %{this.you.dead_t.to(int) + 1}", 0, 40, 28, ALIGN_CENTER, dim)
+        } else {
+            // Crosshair opens up with recoil
+            h.sprite(0, 0, 54.0 + this.you.recoil * 12.0, SPR_CROSSHAIR + this.you.weapon, weapon_color(this.you.weapon, 0.90))
+            if this.hitmarker_t > 0.0 {
+                let k = math.clampf(this.hitmarker_t / 0.18, 0.0, 1.0)
+                h.sprite(0, 0, 70.0 - k * 14.0, SPR_HITMARKER, math.Vec4.new(1.0, 0.30, 0.22, k))
+            }
+            // Red arc towards whoever hit you
+            if this.you.hurt_t > 0.0 {
+                let to = this.you.hurt_from.sub(this.you.pos)
+                let ahead = -math.sinf(this.you.yaw) * to.x - math.cosf(this.you.yaw) * to.z
+                h.arc(math.atan2f(to.dot(this.you.right_dir()), ahead), 0.42, 190.0, 13.0, math.Vec4.new(1.0, 0.14, 0.08, math.minf(1.0, this.you.hurt_t * 1.6)))
+            }
+        }
+
+        // Match clock with the frags on either side, top center
+        let secs = this.time.to(int)
+        let mine = math.Vec4.new(0.30, 0.78, 1.0, 0.95)
+        let theirs = math.Vec4.new(0.35, 1.0, 0.55, 0.95)
+        h.plate(-92, -520, 92, -462, -14, dim)
+        h.text(two_digits(secs / 60) + ":" + two_digits(secs % 60), -7, -474, 42, ALIGN_CENTER, white)
+        h.plate(-262, -520, -100, -462, -14, mine)
+        h.text("YOU", -242, -478, 22, ALIGN_LEFT, dim)
+        h.text("%{this.you.frags}", -124, -472, 48, ALIGN_RIGHT, white)
+        h.plate(100, -520, 262, -462, -14, theirs)
+        h.text("%{this.bot.frags}", 110, -472, 48, ALIGN_LEFT, white)
+        h.text("BOT", 234, -478, 22, ALIGN_RIGHT, dim)
+
+        // Frame rate, top left
+        let fps_color = this.fps >= 55 ? dim : math.Vec4.new(1.0, 0.45, 0.30, 0.95)
+        h.text("%{this.fps} FPS  %{this.frame_ms:.1f} MS", -h.half_w + 28.0, -492, 22, ALIGN_LEFT, fps_color)
+
+        // Health, bottom left, turns red when low
+        let lx = -h.half_w + 36.0
+        let low = this.you.health <= 30.0
+        let red = math.Vec4.new(1.0, 0.26, 0.18, 0.95)
+        let hc = low ? red : white
+        h.plate(lx, 432, lx + 236.0, 510, 18, low ? red : accent)
+        h.quad(lx + 41.0, 451, lx + 57.0, 493, 0.0, SPR_SOLID, hc)
+        h.quad(lx + 28.0, 464, lx + 70.0, 480, 0.0, SPR_SOLID, hc)
+        h.text("%{(this.you.health + 0.999).to(int)}", lx + 92.0, 494, 60, ALIGN_LEFT, hc)
+
+        // Current weapon and refire bar, bottom right
+        let rx = h.half_w - 36.0
+        let name = this.you.weapon == WEAPON_SHOCK ? "SHOCK RIFLE" : (this.you.weapon == WEAPON_ROCKET ? "ROCKET LAUNCHER" : "FLAK CANNON")
+        h.plate(rx - 330.0, 432, rx, 510, -18, accent)
+        h.text(name, rx - 26.0, 474, 30, ALIGN_RIGHT, white)
+        this.hud_bar(h, rx - 300.0, 488, rx - 22.0, 497, 1.0 - math.clampf(this.you.fire_cd / math.maxf(this.you.refire, 0.01), 0.0, 1.0), accent)
+
+        // Weapon bar with dodge meter, bottom center
+        let w: int = 0
+        while w < 3 {
+            let on = w == this.you.weapon
+            let x0 = -273.0 + w.to(f32) * 184.0
+            let y0: f32 = on ? 440.0 : 452.0
+            h.plate(x0, y0, x0 + 172.0, 510, 14, weapon_color(w, on ? 0.95 : 0.30))
+            let a: f32 = on ? 1.0 : 0.42
+            h.quad(x0 + 30.0, y0 + 5.0, x0 + 168.0, y0 + 53.0, 0.0, SPR_WEAPON + w, math.Vec4.new(a, a, a, on ? 1.0 : 0.75))
+            h.text("%{w + 1}", x0 + 14.0, y0 + 26.0, 22, ALIGN_LEFT, on ? white : dim)
+            w++
+        }
+        this.hud_bar(h, -273, 519, 267, 525, 1.0 - math.clampf(this.you.dodge_cd / 0.65, 0.0, 1.0), math.Vec4.new(0.30, 0.78, 1.0, 0.90))
+    }
+
+    fn hud_bar(h: HudPainter, x0: f32, y0: f32, x1: f32, y1: f32, fill: f32, c: math.Vec4) {
+        h.quad(x0, y0, x1, y1, 0.0, SPR_SOLID, math.Vec4.new(0.10, 0.14, 0.20, 0.65))
+        h.quad(x0, y0, x0 + (x1 - x0) * fill, y1, 0.0, SPR_SOLID, c)
+    }
+}

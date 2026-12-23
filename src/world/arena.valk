@@ -1,0 +1,420 @@
+// DM-Aether: baked art assets (assets/meshes, assets/textures), collision world, jump pads and the lamps behind the light bake.
+
+use valk.fs
+use sdl
+use math
+use gltf
+use gfx
+
+/// Collects the triangles players and projectiles collide with.
++ class CollisionBuilder {
+    + tris: Array[math.Tri] (.{})
+
+    + fn add_quad(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3) {
+        this.tris.append(math.Tri.new(p0, p1, p2))
+        this.tris.append(math.Tri.new(p0, p2, p3))
+    }
+
+    // Axis-aligned box from `lo` to `hi` with outward-facing CCW quads.
+    + fn add_box(lo: math.Vec3, hi: math.Vec3) {
+        let x0 = lo.x
+        let y0 = lo.y
+        let z0 = lo.z
+        let x1 = hi.x
+        let y1 = hi.y
+        let z1 = hi.z
+        this.add_quad(math.Vec3.new(x0, y1, z1), math.Vec3.new(x1, y1, z1), math.Vec3.new(x1, y1, z0), math.Vec3.new(x0, y1, z0))
+        this.add_quad(math.Vec3.new(x0, y0, z0), math.Vec3.new(x1, y0, z0), math.Vec3.new(x1, y0, z1), math.Vec3.new(x0, y0, z1))
+        this.add_quad(math.Vec3.new(x0, y0, z1), math.Vec3.new(x1, y0, z1), math.Vec3.new(x1, y1, z1), math.Vec3.new(x0, y1, z1))
+        this.add_quad(math.Vec3.new(x1, y0, z0), math.Vec3.new(x0, y0, z0), math.Vec3.new(x0, y1, z0), math.Vec3.new(x1, y1, z0))
+        this.add_quad(math.Vec3.new(x1, y0, z1), math.Vec3.new(x1, y0, z0), math.Vec3.new(x1, y1, z0), math.Vec3.new(x1, y1, z1))
+        this.add_quad(math.Vec3.new(x0, y0, z0), math.Vec3.new(x0, y0, z1), math.Vec3.new(x0, y1, z1), math.Vec3.new(x0, y1, z0))
+    }
+
+    // Center + half-extents helper.
+    + fn add_box_c(c: math.Vec3, half: math.Vec3) {
+        this.add_box(c.sub(half), c.add(half))
+    }
+
+    // Vertical cylinder at `(cx, y0..y1, cz)` with a top cap.
+    + fn add_cylinder(cx: f32, cz: f32, y0: f32, y1: f32, r0: f32, r1: f32, segs: int) {
+        let top_c = math.Vec3.new(cx, y1, cz)
+        let i: int = 0
+        while i < segs {
+            let a0 = (i.to(f32) / segs.to(f32)) * math.TAU.to(f32)
+            let a1 = ((i + 1).to(f32) / segs.to(f32)) * math.TAU.to(f32)
+            let c0 = math.cosf(a0)
+            let s0 = math.sinf(a0)
+            let c1 = math.cosf(a1)
+            let s1 = math.sinf(a1)
+            let p2 = math.Vec3.new(cx + c1 * r1, y1, cz + s1 * r1)
+            let p3 = math.Vec3.new(cx + c0 * r1, y1, cz + s0 * r1)
+            this.add_quad(math.Vec3.new(cx + c1 * r0, y0, cz + s1 * r0), math.Vec3.new(cx + c0 * r0, y0, cz + s0 * r0), p3, p2)
+            this.tris.append(math.Tri.new(top_c, p2, p3))
+            i++
+        }
+    }
+
+    // Railing along X or Z from `p` to `q` (floor level): same bars and posts as `rail` in tools/art/gen/arena.py.
+    + fn add_rail(p: math.Vec3, q: math.Vec3) {
+        let d = q.sub(p)
+        let along_x = math.absf(d.x) > math.absf(d.z)
+        let heights: [f32 x 3] = { 0.30, 0.62, 1.02 }
+        let halves: [f32 x 3] = { 0.02, 0.02, 0.0375 }
+        let i: uint = 0
+        while i < 3 {
+            let h = halves[i]
+            let half = math.Vec3.new(along_x ? math.absf(d.x) * 0.5 : h, h, along_x ? h : math.absf(d.z) * 0.5)
+            this.add_box_c(p.add(d.scale(0.5)).add(math.Vec3.new(0, heights[i], 0)), half)
+            i++
+        }
+        let n = math.maxf(2.0, d.length() / 1.4).to(int)
+        let k: int = 0
+        while k <= n {
+            this.add_box_c(p.add(d.scale(k.to(f32) / n.to(f32))).add(math.Vec3.new(0, 0.5, 0)), math.Vec3.new(0.035, 0.5, 0.035))
+            k++
+        }
+    }
+
+    // Sloped ramp rising along X from `y0` to `y1`.
+    + fn add_ramp_x(x0: f32, x1: f32, z0: f32, z1: f32, y0: f32, y1: f32) {
+        let a = math.Vec3.new(x0, y0, z1)
+        let b = math.Vec3.new(x1, y1, z1)
+        let c = math.Vec3.new(x1, y1, z0)
+        let d = math.Vec3.new(x0, y0, z0)
+        this.add_quad(a, b, c, d)
+        let yb = math.minf(y0, y1) - 0.3
+        this.add_quad(math.Vec3.new(x0, yb, z1), math.Vec3.new(x1, yb, z1), b, a)
+        this.add_quad(math.Vec3.new(x1, yb, z0), math.Vec3.new(x0, yb, z0), d, c)
+        this.add_quad(math.Vec3.new(x1, yb, z1), math.Vec3.new(x1, yb, z0), c, b)
+    }
+}
+
++ value OUTER_FACE (22.05)   // distance from the centre to the window glass
+
++ struct JumpPad {
+    + pos: math.Vec3
+    + radius: f32
+    + target: math.Vec3  // landing spot
+    + lift: f32          // upward launch speed
+}
+
++ class ArenaAssets {
+    // Static world, drawn as-is every frame (geometry, unlit glow, additive energy)
+    + statics: Array[gfx.DrawItem] (.{})
+
+    // Animated parts
+    + mesh_ring: gfx.GpuMesh
+    + mat_ring: gfx.GpuMaterial
+    + mesh_plasma: gfx.GpuMesh
+    + mat_fighter: gfx.GpuMaterial
+    + mat_glow: gfx.GpuMaterial
+    + weapon_meshes: Array[gfx.GpuMesh] (.{})     // indexed by game.WEAPON_*
+    + weapon_mats: Array[gfx.GpuMaterial] (.{})
+    + held_mats: Array[gfx.GpuMaterial] (.{})     // the same guns, lit by the hall, in the bot's hands
+    + fighter_meshes: Array[gfx.GpuMesh] (.{})    // indexed by game.PART_*
+
+    // World physics & interactive data
+    + bvh: math.Bvh
+    + jump_pads: Array[JumpPad] (.{})
+    + static_lights: Array[gfx.PointLight] (.{})  // the first three belong to the reactor
+
+    + static fn build(r: gfx.Renderer) ArenaAssets !sdl.SdlError {
+        let jump_pads = Array[JumpPad]{}
+        let c = build_collision(jump_pads)
+
+        // Unlit passes take everything from vertex colors; the textures are never sampled
+        let black = r.upload_texture(gfx.solid_texture(0, 0, 0, 255), false) !>
+        let glow = gfx.GpuMaterial { albedo: black, normal: black, orm: black, emissive: black }
+        let assets = ArenaAssets {
+            mesh_ring: r.load_mesh("ring") !>
+            mat_ring: r.load_material("ring", gfx.LIT_PROBES, 1.0) !>
+            mesh_plasma: r.load_mesh("plasma") !>
+            mat_fighter: r.load_material("fighter", gfx.LIT_PROBES, 1.0) !>
+            mat_glow: glow
+            bvh: math.Bvh.build(c.tris)
+            jump_pads: jump_pads
+            static_lights: baked_lights()
+        }
+        each Array[String]{ "shock", "rocket", "flak" } as name {
+            assets.weapon_meshes.append(r.load_mesh(name) !>)
+            let mat = r.load_material(name, gfx.LIT_VIEWMODEL, 1.0) !>
+            assets.weapon_mats.append(mat)
+            assets.held_mats.append(gfx.GpuMaterial { albedo: mat.albedo, normal: mat.normal, orm: mat.orm, emissive: mat.emissive, emissive_strength: mat.emissive_strength, lit: gfx.LIT_PROBES })
+        }
+        each Array[String]{ "pelvis", "torso", "head", "uparm", "forearm", "thigh", "shin", "foot", "uparm_r", "forearm_r", "thigh_r", "shin_r", "foot_r" } as part {
+            assets.fighter_meshes.append(r.load_mesh("fighter_" + part) !>)
+        }
+
+        // grime, streaks, wetness, edge wear per surface
+        assets.add_static(r, "arena_floor", "floor", gfx.LIT_LIGHTMAP, math.Vec4.new(0.55, 0.0, 1.0, 0.7)) !>
+        assets.add_static(r, "arena_tread", "tread", gfx.LIT_LIGHTMAP, math.Vec4.new(0.40, 0.0, 0.6, 0.5)) !>
+        assets.add_static(r, "arena_stone", "stone", gfx.LIT_LIGHTMAP, math.Vec4.new(0.75, 0.8, 0.0, 0.7)) !>
+        assets.add_static(r, "arena_brick", "brick", gfx.LIT_LIGHTMAP, math.Vec4.new(0.60, 0.75, 0.0, 0.5)) !>
+        assets.add_static(r, "arena_trim", "trim", gfx.LIT_LIGHTMAP, math.Vec4.new(0.45, 0.5, 0.0, 1.0)) !>
+        assets.add_static(r, "arena_trimd", "trimd", gfx.LIT_VERTEX, math.Vec4.new(0.50, 0.5, 0.0, 0.6)) !>
+        assets.add_static(r, "arena_rust", "rust", gfx.LIT_VERTEX, math.Vec4.new(0.50, 0.6, 0.0, 0.4)) !>
+        assets.add_static(r, "barrels", "barrel", gfx.LIT_VERTEX, math.Vec4.new(0.25, 0.3, 0.0, 0.0)) !>
+        assets.add_static(r, "crates", "crate", gfx.LIT_VERTEX, math.Vec4.new(0.25, 0.3, 0.0, 0.0)) !>
+        let rubber = gfx.GpuMaterial {
+            albedo: r.upload_texture(gfx.solid_texture(28, 30, 32, 255), false) !>
+            normal: r.upload_texture(gfx.solid_texture(128, 128, 255, 255), false) !>
+            orm: r.upload_texture(gfx.solid_texture(255, 150, 0, 255), false) !>
+            emissive: black
+            lit: gfx.LIT_VERTEX
+        }
+        let id = math.Mat4.identity()
+        assets.statics.append(gfx.DrawItem { mesh: r.load_mesh("arena_black") !>, mat: rubber, model: id })
+        assets.statics.append(gfx.DrawItem { mesh: r.load_mesh("emissive") !>, mat: glow, model: id, pass: gfx.PASS_EMISSIVE, cast_shadow: false })
+        assets.statics.append(gfx.DrawItem { mesh: r.load_mesh("field") !>, mat: glow, model: id, pass: gfx.PASS_FIELD, cast_shadow: false })
+        assets.statics.append(gfx.DrawItem { mesh: r.load_mesh("padglow") !>, mat: glow, model: id, pass: gfx.PASS_FIELD, cast_shadow: false })
+        assets.statics.append(gfx.DrawItem { mesh: r.load_mesh("shafts") !>, mat: glow, model: id, pass: gfx.PASS_FIELD, cast_shadow: false })
+        assets.load_prop(r) !>
+        return assets
+    }
+
+    fn add_static(r: gfx.Renderer, mesh: String, material: String, lit: f32, weather: math.Vec4) !sdl.SdlError {
+        let mat = r.load_material(material, lit) !>
+        mat.grime = weather.x
+        mat.streaks = weather.y
+        mat.wetness = weather.z
+        mat.wear = weather.w
+        this.statics.append(gfx.DrawItem { mesh: r.load_mesh(mesh) !>, mat: mat, model: math.Mat4.identity() })
+    }
+
+    // Optional hero prop: assets/models/prop.glb
+    fn load_prop(r: gfx.Renderer) !sdl.SdlError {
+        if fs.exists("assets/models/prop.glb") {
+            let loaded = gltf.load_glb("assets/models/prop.glb") ! null
+            if isset(loaded) {
+                let uploaded_tex = Array[sdl.GpuTexture]{}
+                each loaded.textures as tex_img {
+                    uploaded_tex.append(r.upload_texture(tex_img, true) !>)
+                }
+                let white = r.upload_texture(gfx.solid_texture(255, 255, 255, 255), false) !>
+                let flat_nrm = r.upload_texture(gfx.solid_texture(128, 128, 255, 255), false) !>
+                let black = r.upload_texture(gfx.solid_texture(0, 0, 0, 255), false) !>
+                let def_mr = r.upload_texture(gfx.solid_texture(255, 180, 128, 255), false) !>
+                each loaded.primitives as prim {
+                    if prim.vertices.length == 0 || prim.indices.length == 0 : continue
+                    let gmesh = r.upload_mesh(prim.vertices, prim.indices) !>
+                    let gmat = gfx.GpuMaterial { albedo: white, normal: flat_nrm, orm: def_mr, lit: gfx.LIT_PROBES, emissive: black }
+                    if prim.material_index >= 0 {
+                        let md = loaded.materials.get(prim.material_index.to(uint)) ! null
+                        if isset(md) {
+                            gmat.base_color = math.Vec4.new(md.base_color.x, md.base_color.y, md.base_color.z, 0.0)
+                            gmat.metallic = md.metallic
+                            gmat.roughness = md.roughness
+                            gmat.emissive_strength = md.emissive_strength / 64.0  // emissive textures store sqrt(radiance / 64)
+                            if md.base_color_tex >= 0 : gmat.albedo = uploaded_tex.get(md.base_color_tex.to(uint)) ! white
+                            if md.normal_tex >= 0 : gmat.normal = uploaded_tex.get(md.normal_tex.to(uint)) ! flat_nrm
+                            if md.mr_tex >= 0 : gmat.orm = uploaded_tex.get(md.mr_tex.to(uint)) ! def_mr
+                            if md.emissive_tex >= 0 : gmat.emissive = uploaded_tex.get(md.emissive_tex.to(uint)) ! black
+                        }
+                    }
+                    this.statics.append(gfx.DrawItem { mesh: gmesh, mat: gmat, model: math.Mat4.translate(math.Vec3.new(0, 1.5, -10)) })
+                }
+            }
+        }
+    }
+}
+
+// Everything solid. Shapes are simpler than the visible geometry on purpose, so movement stays smooth.
++ fn build_collision(jump_pads: Array[JumpPad]) CollisionBuilder {
+    let c = CollisionBuilder {}
+
+    // === 1. LOWER COURTYARD FLOOR (44m x 44m) + CENTRAL SUNKEN REACTOR PLINTH ===
+    // 4 floor slabs framing a central 8m x 8m recessed reactor pit
+    c.add_box(math.Vec3.new(-22, -0.5, -22), math.Vec3.new(22, 0.0, -4.5))
+    c.add_box(math.Vec3.new(-22, -0.5,  4.5), math.Vec3.new(22, 0.0, 22))
+    c.add_box(math.Vec3.new(-22, -0.5, -4.5), math.Vec3.new(-4.5, 0.0, 4.5))
+    c.add_box(math.Vec3.new( 4.5, -0.5, -4.5), math.Vec3.new(22, 0.0, 4.5))
+    // Recessed reactor pit floor
+    c.add_box(math.Vec3.new(-4.6, -1.5, -4.6), math.Vec3.new(4.6, -1.0, 4.6))
+    // Stepped perimeter lip around reactor pit
+    c.add_box(math.Vec3.new(-4.8, -1.0, -4.8), math.Vec3.new(4.8, -0.5, -4.3))
+    c.add_box(math.Vec3.new(-4.8, -1.0,  4.3), math.Vec3.new(4.8, -0.5,  4.8))
+    c.add_box(math.Vec3.new(-4.8, -1.0, -4.3), math.Vec3.new(-4.3, -0.5, 4.3))
+    c.add_box(math.Vec3.new( 4.3, -1.0, -4.3), math.Vec3.new( 4.8, -0.5, 4.3))
+
+    // Central Reactor Pedestal & Sky Containment Arch
+    c.add_cylinder(0, 0, -1.0, 0.6, 2.3, 1.85, 8)
+    c.add_cylinder(0, 0, 11.2, 13.0, 2.4, 3.0, 8)
+
+    // === 2. UPPER CATWALK GALLERY (y = 4.2m) + BRIDGES + STEPPED RAMPS ===
+    let uy: f32 = 4.2
+    // North & South upper galleries
+    c.add_box(math.Vec3.new(-22, uy - 0.45, -22), math.Vec3.new(22, uy, -14.5))
+    c.add_box(math.Vec3.new(-22, uy - 0.45,  14.5), math.Vec3.new(22, uy, 22))
+    // East & West upper galleries
+    c.add_box(math.Vec3.new(-22, uy - 0.45, -14.5), math.Vec3.new(-14.5, uy, 14.5))
+    c.add_box(math.Vec3.new( 14.5, uy - 0.45, -14.5), math.Vec3.new(22, uy, 14.5))
+
+    // Two central elevated sniper balconies jutting toward the reactor
+    c.add_box(math.Vec3.new(-3.2, uy - 0.45, -14.5), math.Vec3.new(3.2, uy, -8.5))
+    c.add_box(math.Vec3.new(-3.2, uy - 0.45,   8.5), math.Vec3.new(3.2, uy, 14.5))
+    // Structural beams along the catwalk edges, with gaps where people walk: balconies and ramp tops
+    each Array[f32]{ -1.0, 1.0 } as s : each Array[f32]{ -1.0, 1.0 } as e {
+        c.add_box_c(math.Vec3.new(e * 9.0, uy - 0.215, s * 14.5), math.Vec3.new(5.8, 0.335, 0.3))
+        c.add_box_c(math.Vec3.new(s * 14.5, uy - 0.215, e * 8.325), math.Vec3.new(0.3, 0.335, 5.875))
+    }
+    // Low metallic cover parapets on balconies
+    c.add_box(math.Vec3.new(-3.2, uy, -8.7), math.Vec3.new(-1.1, uy + 0.95, -8.4))
+    c.add_box(math.Vec3.new( 1.1, uy, -8.7), math.Vec3.new( 3.2, uy + 0.95, -8.4))
+    c.add_box(math.Vec3.new(-3.2, uy,  8.4), math.Vec3.new(-1.1, uy + 0.95,  8.7))
+    c.add_box(math.Vec3.new( 1.1, uy,  8.4), math.Vec3.new( 3.2, uy + 0.95,  8.7))
+
+    // Railings: the real bars and posts, so they stop players but shots still pass between them
+    let ends: [f32 x 2] = { -1.0, 1.0 }
+    each ends as s {
+        each ends as e {
+            c.add_rail(math.Vec3.new(e * 3.4, uy + 0.1, s * 14.5), math.Vec3.new(e * 13.4, uy + 0.1, s * 14.5))
+            c.add_rail(math.Vec3.new(s * 14.5, uy + 0.1, e * 2.6), math.Vec3.new(s * 14.5, uy + 0.1, e * 13.4))
+            c.add_rail(math.Vec3.new(e * 3.1, uy, s * 8.8), math.Vec3.new(e * 3.1, uy, s * 14.2))
+        }
+    }
+
+    // Sweeping sloped ramps connecting lower courtyard to East & West galleries
+    c.add_ramp_x(6.2, 14.5, -2.4, 2.4, 0.0, uy)
+    c.add_ramp_x(-6.2, -14.5, -2.4, 2.4, 0.0, uy)
+
+    // === 3. FOUR MONUMENTAL INNER PILLARS + GOTHIC OVERHEAD ARCHES ===
+    let p_coords: [f32 x 2] = { -11.0, 11.0 }
+    let px_i: uint = 0
+    while px_i < 2 {
+        let pz_i: uint = 0
+        while pz_i < 2 {
+            let px = p_coords[px_i]
+            let pz = p_coords[pz_i]
+            // Heavy gothic stone column + metallic base/capital ribs
+            c.add_box_c(math.Vec3.new(px, 6.2, pz), math.Vec3.new(1.15, 6.2, 1.15))
+            c.add_box_c(math.Vec3.new(px, 0.55, pz), math.Vec3.new(1.42, 0.55, 1.42))
+            c.add_box_c(math.Vec3.new(px, uy, pz), math.Vec3.new(1.38, 0.42, 1.38))
+            c.add_box_c(math.Vec3.new(px, 12.2, pz), math.Vec3.new(1.5, 0.6, 1.5))
+            pz_i++
+        }
+        px_i++
+    }
+
+    // Dramatic overhead vault ribs spanning the arena (casts crisp shadow bars + volumetric sunbeams!)
+    let rx: f32 = -11.0
+    while rx <= 11.1 {
+        c.add_box(math.Vec3.new(rx - 0.7, 12.1, -22.0), math.Vec3.new(rx + 0.7, 13.6, 22.0))
+        c.add_box(math.Vec3.new(-22.0, 12.1, rx - 0.7), math.Vec3.new(22.0, 13.6, rx + 0.7))
+        rx += 11.0
+    }
+
+    // === 4. PERIMETER GOTHIC CATHEDRAL WALLS WITH OPEN CLERESTORY ARCHES ===
+    // Lower solid fortress walls (0..5.2m) + upper buttresses leaving giant sunlit sky openings!
+    // North (-Z) & South (+Z) walls
+    c.add_box(math.Vec3.new(-23.0, -0.5, -23.0), math.Vec3.new(23.0, 5.4, -21.5))
+    c.add_box(math.Vec3.new(-23.0, -0.5,  21.5), math.Vec3.new(23.0, 5.4,  23.0))
+    c.add_box(math.Vec3.new(-23.0, 11.4, -23.0), math.Vec3.new(23.0, 14.5, -21.5))
+    c.add_box(math.Vec3.new(-23.0, 11.4,  21.5), math.Vec3.new(23.0, 14.5,  23.0))
+    // West (-X) & East (+X) walls
+    c.add_box(math.Vec3.new(-23.0, -0.5, -21.5), math.Vec3.new(-21.5, 5.4, 21.5))
+    c.add_box(math.Vec3.new( 21.5, -0.5, -21.5), math.Vec3.new( 23.0, 5.4, 21.5))
+    c.add_box(math.Vec3.new(-23.0, 11.4, -21.5), math.Vec3.new(-21.5, 14.5, 21.5))
+    c.add_box(math.Vec3.new( 21.5, 11.4, -21.5), math.Vec3.new( 23.0, 14.5, 21.5))
+
+    // Glass: closes the big window openings just inside the visible frames
+    let g0: f32 = OUTER_FACE
+    let g1: f32 = OUTER_FACE + 0.3
+    c.add_box(math.Vec3.new(-23.0, 5.2, -g1), math.Vec3.new(23.0, 11.6, -g0))
+    c.add_box(math.Vec3.new(-23.0, 5.2,  g0), math.Vec3.new(23.0, 11.6,  g1))
+    c.add_box(math.Vec3.new(-g1, 5.2, -23.0), math.Vec3.new(-g0, 11.6, 23.0))
+    c.add_box(math.Vec3.new( g0, 5.2, -23.0), math.Vec3.new( g1, 11.6, 23.0))
+
+    // Tall perimeter gothic pilasters framing the sunlit sky windows
+    let wpos: f32 = -21.0
+    while wpos <= 21.1 {
+        c.add_box_c(math.Vec3.new(wpos, 8.4, -21.7), math.Vec3.new(1.3, 3.2, 1.2))
+        c.add_box_c(math.Vec3.new(wpos, 8.4,  21.7), math.Vec3.new(1.3, 3.2, 1.2))
+        c.add_box_c(math.Vec3.new(-21.7, 8.4, wpos), math.Vec3.new(1.2, 3.2, 1.3))
+        c.add_box_c(math.Vec3.new( 21.7, 8.4, wpos), math.Vec3.new(1.2, 3.2, 1.3))
+        // Metallic trim buttress ribs on the pilasters
+        c.add_box_c(math.Vec3.new(wpos, 6.2, -20.8), math.Vec3.new(0.45, 6.2, 0.45))
+        c.add_box_c(math.Vec3.new(wpos, 6.2,  20.8), math.Vec3.new(0.45, 6.2, 0.45))
+        c.add_box_c(math.Vec3.new(-20.8, 6.2, wpos), math.Vec3.new(0.45, 6.2, 0.45))
+        c.add_box_c(math.Vec3.new( 20.8, 6.2, wpos), math.Vec3.new(0.45, 6.2, 0.45))
+        wpos += 10.5
+    }
+
+    // Tactical low cover crates/barricades on the courtyard floor
+    c.add_box_c(math.Vec3.new( 0.0, 0.75, -10.0), math.Vec3.new(2.2, 0.75, 0.6))
+    c.add_box_c(math.Vec3.new( 0.0, 0.75,  10.0), math.Vec3.new(2.2, 0.75, 0.6))
+
+    // === 5. FOUR GLOWING JUMP PADS (launch players onto the upper catwalks!) ===
+    // They stand in the open courtyard and throw you over the railing onto the north and south galleries.
+    let jp_positions: [math.Vec3 x 4] = {
+        math.Vec3.new(-5.4, 0.0, -10.8)
+        math.Vec3.new( 5.4, 0.0, -10.8)
+        math.Vec3.new(-5.4, 0.0,  10.8)
+        math.Vec3.new( 5.4, 0.0,  10.8)
+    }
+    let ji: uint = 0
+    while ji < 4 {
+        let jp = jp_positions[ji]
+        c.add_cylinder(jp.x, jp.z, 0.0, 0.22, 1.45, 1.25, 12)
+        jump_pads.append(JumpPad { pos: jp, radius: 1.5, target: math.Vec3.new(jp.x, uy, jp.z > 0.0 ? 17.6 : -17.6), lift: 18.0 })
+        ji++
+    }
+
+    // === 6. PROPS: gallery support columns, balcony legs, barrels, crates ===
+    let sides: [f32 x 2] = { -1.0, 1.0 }
+    let along: [f32 x 4] = { -13.5, -6.75, 6.75, 13.5 }
+    each sides as s {
+        each along as k {
+            c.add_box(math.Vec3.new(k - 0.35, 0, s * 15.7 - 0.35), math.Vec3.new(k + 0.35, uy - 0.45, s * 15.7 + 0.35))
+            c.add_box(math.Vec3.new(s * 15.7 - 0.35, 0, k - 0.35), math.Vec3.new(s * 15.7 + 0.35, uy - 0.45, k + 0.35))
+        }
+        each sides as e {
+            c.add_box(math.Vec3.new(e * 3.0 - 0.25, 0, s * 9.0 - 0.25), math.Vec3.new(e * 3.0 + 0.25, uy - 0.45, s * 9.0 + 0.25))
+        }
+    }
+    let barrels: [math.Vec2 x 6] = {
+        math.Vec2.new(-13.0, -9.6), math.Vec2.new(-13.3, -8.7), math.Vec2.new(-12.5, -8.9)
+        math.Vec2.new( 13.1,  9.2), math.Vec2.new( 12.6, -12.9), math.Vec2.new(9.6, -13.5)
+    }
+    each barrels as b : c.add_cylinder(b.x, b.y, 0.0, 1.0, 0.36, 0.36, 8)
+    c.add_box_c(math.Vec3.new(-12.55, 0.35, 8.65), math.Vec3.new(0.55, 0.35, 0.40))
+    c.add_box_c(math.Vec3.new( 12.90, 0.18, -9.30), math.Vec3.new(0.38, 0.18, 0.52))
+    c.add_box_c(math.Vec3.new( -6.30, 0.18, -12.90), math.Vec3.new(0.35, 0.18, 0.52))
+    return c
+}
+
+// The lamps used by the light bake (tools/art/arena.py). Watts / 4 pi = intensity.
+fn baked_lights() Array[gfx.PointLight] {
+    let out = Array[gfx.PointLight]{}
+    let blue = math.Vec3.new(0.16, 0.55, 1.0)
+    out.append(gfx.PointLight { pos: math.Vec3.new(0, 2.8, 0), radius: 30.0, color: blue, intensity: 71.6, haze: 1.0 })
+    out.append(gfx.PointLight { pos: math.Vec3.new(0, 6.0, 0), radius: 30.0, color: blue, intensity: 87.5, haze: 1.0 })
+    out.append(gfx.PointLight { pos: math.Vec3.new(0, 9.2, 0), radius: 30.0, color: blue, intensity: 63.7, haze: 1.0 })
+    let sides: [f32 x 2] = { -1.0, 1.0 }
+    let amber = math.Vec3.new(1.0, 0.45, 0.14)
+    each sides as sx {
+        each sides as sz {
+            out.append(gfx.PointLight { pos: math.Vec3.new(sx * 9.3, 2.6, sz * 11.0), radius: 12.0, color: amber, intensity: 8.75, haze: 1.3 })
+            out.append(gfx.PointLight { pos: math.Vec3.new(sx * 11.0, 7.6, sz * 9.3), radius: 12.0, color: amber, intensity: 10.3, haze: 1.3 })
+            out.append(gfx.PointLight { pos: math.Vec3.new(sx * 5.4, 0.9, sz * 10.8), radius: 9.0, color: math.Vec3.new(0.12, 0.6, 1.0), intensity: 9.5, haze: 1.6 })
+        }
+    }
+    add_spot(out, -8, 11.8, -11, -8, -13.3, 207.0, 26.0)
+    add_spot(out,  8, 11.8, -11,  8, -13.3, 207.0, 26.0)
+    add_spot(out, -8, 11.8,  11, -8,  13.3, 207.0, 26.0)
+    add_spot(out,  8, 11.8,  11,  8,  13.3, 207.0, 26.0)
+    add_spot(out, -11, 12.2,   4, -8.8,   3.6, 151.0, 34.0)
+    add_spot(out,  11, 12.2,  -4,  8.8,  -3.6, 151.0, 34.0)
+    add_spot(out,  -4, 12.2, -17, -3.2, -15.3, 151.0, 34.0)
+    add_spot(out,   5, 12.2,  17,  4.0,  15.3, 151.0, 34.0)
+    return out
+}
+
+fn add_spot(out: Array[gfx.PointLight], x: f32, y: f32, z: f32, tx: f32, tz: f32, intensity: f32, angle: f32) {
+    let pos = math.Vec3.new(x, y, z)
+    out.append(gfx.PointLight {
+        pos: pos, radius: 24.0, color: math.Vec3.new(0.68, 0.84, 1.0), intensity: intensity, haze: 0.0
+        dir: math.Vec3.new(tx, 0, tz).sub(pos).normalized()
+        cos_outer: math.cosf(angle * 0.5 * math.DEG2RAD.to(f32))
+    })
+}

@@ -1,0 +1,1258 @@
+// UT3-style FPS Gameplay: Movement, Double-Tap Dodge, Jump Pads, 3 Iconic Weapons, Projectiles, Particles.
+
+use math
+use gfx
+use world
+use audio
+
++ value WEAPON_SHOCK (0)
++ value WEAPON_ROCKET (1)
++ value WEAPON_FLAK (2)
+
+value PROJ_SHOCK_ORB (0)
+value PROJ_ROCKET (1)
+value PROJ_FLAK_SHARD (2)
+value PROJ_FLAK_SHELL (3)
+value MAX_HEALTH (100.0)
+value DEAD_TIME (2.5)
+value SPAWN_GRACE (1.5)
+value REGEN_DELAY (5.0)
+value REGEN_RATE (12.0)
+
+value PLAYER_RADIUS (0.48)
+value GRAVITY (21.5)
+value STEP_HEIGHT (0.35)
+value PLAYER_HEIGHT (1.82)
+value EYE_HEIGHT (1.58)
+value WORLD_FOV (76.0)
+value WEAPON_FOV (54.0)   // the weapon has its own, narrower lens
+
+// Damage of a direct hit; blasts fade out over distance
+value DMG_SHOCK (45.0)
+value DMG_ORB (45.0)
+value DMG_COMBO (150.0)
+value DMG_ROCKET (90.0)
+value DMG_SHELL (80.0)
+value DMG_SHARD (14.0)
+
++ struct InputState {
+    + forward: bool (false)
+    + back: bool (false)
+    + left: bool (false)
+    + right: bool (false)
+    + jump_pressed: bool (false)
+    + fire_primary: bool (false)
+    + fire_secondary: bool (false)
+    + mouse_dx: f32 (0)
+    + mouse_dy: f32 (0)
+    + weapon_req: i32 (-1)
+    + tap_dir: i32 (-1)    // 0=W, 1=S, 2=A, 3=D double-tap dodge trigger
+}
+
+class Projectile {
+    kind: int
+    pos: math.Vec3
+    vel: math.Vec3
+    life: f32
+    bounces: int (0)
+    radius: f32 (0.25)
+    trail_accum: f32 (0)
+    age: f32 (0)
+    owner: Fighter
+    judged: bool (false)      // the bot has decided whether to dodge it
+    offset: math.Vec3 (.{})   // from the aim line to the visible barrel; fades out in flight
+
+    fn drawn_pos() math.Vec3 {
+        return this.pos.add(this.offset.scale(math.clampf(1.0 - this.age * 5.0, 0.0, 1.0)))
+    }
+}
+
+class Particle {
+    pos: math.Vec3
+    vel: math.Vec3
+    end_pos: math.Vec3 (.{})   // used for beams (kind=3)
+    color: math.Vec3
+    size: f32
+    grow: f32 (0)
+    life: f32
+    max_life: f32
+    gravity: f32 (0)
+    bounce: bool (false)
+    kind: f32 (0)              // see KIND_*
+    seed: f32 (0)              // picks the shape and rotation of smoke, fire and flashes
+}
+
+// Particle looks, shared with shaders/particle.frag
+value KIND_GLOW (0.0)
+value KIND_SMOKE (1.0)
+value KIND_RING (2.0)
+value KIND_BEAM (3.0)
+value KIND_FIRE (4.0)
+value KIND_LIGHTNING (5.0)
+value KIND_FLASH (6.0)
+
+class TempLight {
+    pos: math.Vec3
+    radius: f32
+    color: math.Vec3
+    intensity: f32
+    life: f32
+    max_life: f32
+}
+
++ class Game {
+    + you: Fighter
+    + bot: Fighter
+    + bot_on: bool (true)     // tests and screenshots can switch its brain off
+    brain: Brain
+    + nav: ?Nav (null)
+
+    + time: f32 (0.0)
+    + fps: int (0)
+    + frame_ms: f32 (0.0)
+
+    sway_x: f32 (0.0)
+    sway_y: f32 (0.0)
+    hitmarker_t: f32 (0.0)
+    flash_t: f32 (0.0)
+    flash_color: math.Vec3 (.{ x: 0.65, y: 0.35, z: 1.0 })
+    chroma_kick: f32 (0.0)
+    ambient_spawn: f32 (0.0)
+    ricochet_cd: f32 (0.0)
+    rng: u32 (0xC0FFEE12)
+
+    projectiles: Array[Projectile] (.{})
+    particles: Array[Particle] (.{})
+    temp_lights: Array[TempLight] (.{})
+    gibs: Array[Gib] (.{})
+    query_buf: Array[u32] (.{})
+
+    + static fn create() Game {
+        return Game {
+            you: Fighter { human: true, pos: math.Vec3.new(0.0, 0.2, 16.5), pitch: -0.06 }
+            bot: Fighter { human: false, pos: math.Vec3.new(0.0, 0.2, -16.5), yaw: math.PI.to(f32), grace_t: SPAWN_GRACE }
+            brain: Brain {}
+        }
+    }
+
+    + fn foe_of(f: Fighter) Fighter { return f.human ? this.bot : this.you }
+
+    // Your own sounds are close and centered, the bot's come from where it stands
+    fn sound(f: Fighter, sfx: audio.SoundEngine, kind: int, volume: f32, pan: f32 (0.0)) {
+        if f.human : sfx.play(kind, volume, pan)
+        else : sfx.play_3d(kind, f.chest(), this.you.eye_pos(), this.you.right_dir(), volume * 1.25)
+    }
+
+    + static fn spawn_points() Array[math.Vec3] {
+        return Array[math.Vec3]{
+            math.Vec3.new(0.0, 0.2, 16.5), math.Vec3.new(0.0, 0.2, -16.5), math.Vec3.new(-16.5, 0.2, -16.5)
+            math.Vec3.new(16.5, 0.2, -16.5), math.Vec3.new(-16.5, 0.2, 16.5), math.Vec3.new(16.5, 0.2, 16.5)
+        }
+    }
+
+    fn randf() f32 {
+        this.rng = this.rng * 1664525 + 1013904223
+        return ((this.rng >> 8) & 0xFFFFFF).to(f32) / 16777216.0
+    }
+
+    fn rand_signed() f32 {
+        return this.randf() * 2.0 - 1.0
+    }
+
+    // UT3 movement: ground friction, air control, double-tap dodge and jump pads
+    + fn move_fighter(f: Fighter, dt: f32, input: InputState, bvh: math.Bvh, jump_pads: Array[world.JumpPad], sfx: audio.SoundEngine) {
+        let fwd_flat = math.Vec3.new(-math.sinf(f.yaw), 0.0, -math.cosf(f.yaw))
+        let right_flat = math.Vec3.new(math.cosf(f.yaw), 0.0, -math.sinf(f.yaw))
+        let wish = math.Vec3.zero()
+        if input.forward : wish = wish.add(fwd_flat)
+        if input.back    : wish = wish.sub(fwd_flat)
+        if input.right   : wish = wish.add(right_flat)
+        if input.left    : wish = wish.sub(right_flat)
+        if wish.length_sq() > 0.001 : wish = wish.normalized()
+
+        let max_speed: f32 = 10.2
+        if f.on_ground {
+            let friction: f32 = 9.0
+            let hvel = math.Vec3.new(f.vel.x, 0, f.vel.z)
+            let spd = hvel.length()
+            if spd > 0.001 {
+                let drop = spd * friction * dt
+                let ns = math.maxf(0.0, spd - drop)
+                hvel = hvel.scale(ns / spd)
+            }
+            let accel: f32 = 85.0
+            let cur_proj = hvel.dot(wish)
+            let add_spd = math.clampf(max_speed - cur_proj, 0.0, accel * dt)
+            hvel = hvel.add(wish.scale(add_spd))
+            f.vel.x = hvel.x
+            f.vel.z = hvel.z
+
+            if input.jump_pressed {
+                f.vel.y = 8.4
+                f.on_ground = false
+                this.sound(f, sfx, audio.SFX_JUMP, 0.5)
+            }
+
+            // Classic UT double-tap directional dodge!
+            if input.tap_dir >= 0 && f.dodge_cd <= 0.0 {
+                let ddir = match input.tap_dir {
+                    0 => fwd_flat
+                    1 => fwd_flat.neg()
+                    2 => right_flat.neg()
+                    default => right_flat
+                }
+                // Only the speed along the dodge is replaced; whatever you had across it carries on
+                let across = math.Vec3.new(-ddir.z, 0.0, ddir.x)
+                let kept = math.clampf(f.vel.dot(across), -max_speed, max_speed)
+                // Tapping sideways turns the run diagonal for a moment and costs a little speed; give that back
+                let held = wish.dot(across)
+                if math.absf(held) > 0.5 && kept * held > 0.0 && math.absf(kept) > max_speed * 0.6 {
+                    kept = kept > 0.0 ? max_speed : -max_speed
+                }
+                f.vel.x = ddir.x * 16.5 + across.x * kept
+                f.vel.z = ddir.z * 16.5 + across.z * kept
+                f.vel.y = 5.4
+                f.on_ground = false
+                f.dodge_cd = 0.65
+                if f.human : this.chroma_kick = 0.06
+                this.sound(f, sfx, audio.SFX_DODGE, 0.7)
+            }
+        } else {
+            // Crisp UT air strafe control
+            let hvel = math.Vec3.new(f.vel.x, 0, f.vel.z)
+            let air_proj = hvel.dot(wish)
+            let add_spd = math.clampf(max_speed - air_proj, 0.0, 26.0 * dt)
+            f.vel.x += wish.x * add_spd
+            f.vel.z += wish.z * add_spd
+        }
+
+        // Gravity
+        f.vel.y -= GRAVITY * dt
+
+        // Move and resolve capsule-vs-BVH collision
+        let fall_speed = -f.vel.y
+        this.move_and_collide(f, dt, bvh)
+        if f.on_ground {
+            if f.air_time > 0.18 && fall_speed > 3.0 : this.sound(f, sfx, audio.SFX_LAND, math.clampf(fall_speed * 0.055, 0.25, 0.85))
+            f.air_time = 0.0
+        } else {
+            f.air_time += dt
+        }
+
+        // Jump pads check
+        each jump_pads as jp {
+            let dx = f.pos.x - jp.pos.x
+            let dz = f.pos.z - jp.pos.z
+            let dy = math.absf(f.pos.y - jp.pos.y)
+            if dx * dx + dz * dz < jp.radius * jp.radius && dy < 1.2 && f.vel.y < 10.0 {
+                // Ballistic arc from wherever you stepped on to the landing spot, high enough to clear the railing
+                let rise = jp.target.y - f.pos.y
+                let flight = (jp.lift + math.sqrtf(jp.lift * jp.lift - 2.0 * GRAVITY * rise)) / GRAVITY
+                f.vel = math.Vec3.new((jp.target.x - f.pos.x) / flight, jp.lift, (jp.target.z - f.pos.z) / flight)
+                f.on_ground = false
+                if f.human : this.chroma_kick = 0.09
+                this.sound(f, sfx, audio.SFX_JUMPPAD, 0.8)
+                this.spawn_sparks(jp.pos.add(math.Vec3.new(0, 0.4, 0)), math.Vec3.up(), math.Vec3.new(0.6, 3.6, 8.0), 34, 7.5)
+            }
+        }
+
+        // Walk headbob
+        let horiz_spd = math.sqrtf(f.vel.x * f.vel.x + f.vel.z * f.vel.z)
+        let target_bob = (f.on_ground && horiz_spd > 0.6) ? math.clampf(horiz_spd / max_speed, 0.0, 1.0) : 0.0
+        f.bob_amt = math.lerpf(f.bob_amt, target_bob, math.minf(1.0, dt * 10.0))
+        let stride = (f.bob_phase / math.PI.to(f32)).to(int)
+        f.bob_phase += dt * (4.8 + horiz_spd * 0.42)
+        if f.bob_amt > 0.4 && (f.bob_phase / math.PI.to(f32)).to(int) != stride {
+            this.sound(f, sfx, audio.SFX_STEP, 0.42 * f.bob_amt, stride % 2 == 0 ? -0.15 : 0.15)
+        }
+    }
+
+    + fn update(dt_raw: f32, player_input: InputState, bvh: math.Bvh, jump_pads: Array[world.JumpPad], sfx: audio.SoundEngine) {
+        let dt = math.clampf(dt_raw, 0.0005, 0.05)
+        this.time += dt
+        let you = this.you
+        let bot = this.bot
+        this.update_health(you, dt, sfx)
+        this.update_health(bot, dt, sfx)
+        let input = you.alive() ? player_input : InputState {}
+        if this.hitmarker_t > 0.0 : this.hitmarker_t = math.maxf(0.0, this.hitmarker_t - dt)
+        if this.flash_t > 0.0 : this.flash_t = math.maxf(0.0, this.flash_t - dt)
+        this.ricochet_cd = math.maxf(0.0, this.ricochet_cd - dt)
+        this.chroma_kick = math.lerpf(this.chroma_kick, 0.0, math.minf(1.0, dt * 7.5))
+
+        // Mouse look + viewmodel sway
+        let sens: f32 = 0.0022
+        you.yaw -= input.mouse_dx * sens
+        you.pitch = math.clampf(you.pitch - input.mouse_dy * sens, -1.48, 1.48)
+        this.sway_x = math.lerpf(this.sway_x, math.clampf(-input.mouse_dx * 0.0008, -0.045, 0.045), math.minf(1.0, dt * 10.0))
+        this.sway_y = math.lerpf(this.sway_y, math.clampf(input.mouse_dy * 0.0008, -0.045, 0.045), math.minf(1.0, dt * 10.0))
+
+        let bot_input = InputState {}
+        if this.bot_on && bot.alive() {
+            let nav = this.nav ?? Nav.build(bvh, jump_pads)
+            this.nav = nav
+            bot_input = this.think(bot, you, dt, bvh, nav)
+        }
+        this.step_fighter(you, dt, input, bvh, jump_pads, sfx)
+        this.step_fighter(bot, dt, bot_input, bvh, jump_pads, sfx)
+        this.keep_apart(bvh)
+
+        // === UPDATE PROJECTILES, PARTICLES, LIGHTS ===
+        this.update_projectiles(dt, bvh, sfx)
+        this.update_gibs(dt, bvh)
+        this.update_particles(dt)
+        this.update_temp_lights(dt)
+        this.update_loops(sfx)
+
+        // Ambient rising plasma embers from central reactor core
+        this.ambient_spawn += dt
+        if this.ambient_spawn >= 0.035 {
+            this.ambient_spawn = 0.0
+            let ang = this.randf() * math.TAU.to(f32)
+            let rad = 0.5 + this.randf() * 2.2
+            this.spawn_particle(Particle {
+                pos: math.Vec3.new(math.cosf(ang) * rad, 0.4 + this.randf() * 1.5, math.sinf(ang) * rad)
+                vel: math.Vec3.new(this.rand_signed() * 0.6, 2.4 + this.randf() * 2.8, this.rand_signed() * 0.6)
+                color: math.Vec3.new(0.8, 3.2, 8.0)
+                size: 0.035 + this.randf() * 0.04
+                life: 2.2 + this.randf() * 1.6
+                max_life: 3.8
+                gravity: -0.4
+                kind: 0.0
+            })
+        }
+    }
+
+    fn step_fighter(f: Fighter, dt: f32, input: InputState, bvh: math.Bvh, jump_pads: Array[world.JumpPad], sfx: audio.SoundEngine) {
+        f.dodge_cd = math.maxf(0.0, f.dodge_cd - dt)
+        f.muzzle_t = math.maxf(0.0, f.muzzle_t - dt)
+        f.switch_t = math.maxf(0.0, f.switch_t - dt * 4.5)
+        f.recoil = math.lerpf(f.recoil, 0.0, math.minf(1.0, dt * 11.0))
+        if !f.alive() && !f.human : return
+        this.move_fighter(f, dt, input, bvh, jump_pads, sfx)
+        if f.alive() : this.update_weapon(f, dt, input, bvh, sfx)
+        if !f.human : animate(f, dt)
+    }
+
+    // The two can't stand inside each other
+    fn keep_apart(bvh: math.Bvh) {
+        let a = this.you
+        let b = this.bot
+        if !a.alive() || !b.alive() || math.absf(a.pos.y - b.pos.y) > PLAYER_HEIGHT : return
+        let d = math.Vec3.new(b.pos.x - a.pos.x, 0, b.pos.z - a.pos.z)
+        let len = d.length()
+        let gap: f32 = PLAYER_RADIUS * 2.0 - len
+        if gap <= 0.0 : return
+        let n = len > 0.01 ? d.scale(1.0 / len) : math.Vec3.new(1, 0, 0)
+        // Only the part of the speed that brings them closer is lost; walls get the last word
+        each Array[Fighter]{ a, b } as f {
+            let out = f.human ? n.neg() : n
+            f.pos = f.pos.add(out.scale(gap * 0.5))
+            let vn = f.vel.dot(out)
+            if vn < 0.0 : f.vel = f.vel.sub(out.scale(vn))
+            let ground = f.on_ground
+            this.move_step(f, 0.0, bvh)
+            f.on_ground = ground || f.on_ground
+        }
+    }
+
+    // Iterative capsule-vs-BVH-triangle sliding collision (handles floors, ramps, pillars, ceilings smoothly).
+    // Moves in steps of at most 0.2 m, so a fast dodge or a slow frame can't skip through a thin railing.
+    fn move_and_collide(f: Fighter, dt: f32, bvh: math.Bvh) {
+        f.on_ground = false
+        let steps = (f.vel.length() * dt / 0.2).to(int) + 1
+        let i: int = 0
+        while i < steps {
+            this.move_step(f, dt / steps.to(f32), bvh)
+            i++
+        }
+        // Last resort: nothing may push the player out through or over the outer walls
+        let edge: f32 = world.OUTER_FACE - PLAYER_RADIUS
+        if math.absf(f.pos.x) > edge {
+            f.pos.x = math.clampf(f.pos.x, -edge, edge)
+            f.vel.x = 0.0
+        }
+        if math.absf(f.pos.z) > edge {
+            f.pos.z = math.clampf(f.pos.z, -edge, edge)
+            f.vel.z = 0.0
+        }
+    }
+
+    fn move_step(f: Fighter, dt: f32, bvh: math.Bvh) {
+        f.pos = f.pos.add(f.vel.scale(dt))
+
+        let iter: int = 0
+        while iter < 4 {
+            let p_lo = math.Vec3.new(f.pos.x - PLAYER_RADIUS - 0.2, f.pos.y - 0.2, f.pos.z - PLAYER_RADIUS - 0.2)
+            let p_hi = math.Vec3.new(f.pos.x + PLAYER_RADIUS + 0.2, f.pos.y + PLAYER_HEIGHT + 0.2, f.pos.z + PLAYER_RADIUS + 0.2)
+            bvh.query_aabb(math.Aabb { lo: p_lo, hi: p_hi }, this.query_buf)
+
+            let pushed = false
+            let seg_a = math.Vec3.new(f.pos.x, f.pos.y + PLAYER_RADIUS, f.pos.z)
+            let seg_b = math.Vec3.new(f.pos.x, f.pos.y + PLAYER_HEIGHT - PLAYER_RADIUS, f.pos.z)
+
+            each this.query_buf as ti {
+                let tri = bvh.tris.get(ti.to(uint)) ! continue
+                // Find closest point between capsule vertical segment [seg_a..seg_b] and triangle
+                // Sample bottom sphere, top sphere, and mid-height projection
+                let best_q = seg_a
+                let best_c = math.closest_point_on_tri(seg_a, tri.a, tri.b, tri.c)
+                let best_d2 = seg_a.sub(best_c).length_sq()
+
+                let c_top = math.closest_point_on_tri(seg_b, tri.a, tri.b, tri.c)
+                let d2_top = seg_b.sub(c_top).length_sq()
+                if d2_top < best_d2 {
+                    best_d2 = d2_top
+                    best_q = seg_b
+                    best_c = c_top
+                }
+
+                // Project triangle closest point onto capsule axis to catch sharp edges/walls
+                let proj_y = math.clampf(best_c.y, seg_a.y, seg_b.y)
+                let q_mid = math.Vec3.new(f.pos.x, proj_y, f.pos.z)
+                let c_mid = math.closest_point_on_tri(q_mid, tri.a, tri.b, tri.c)
+                let d2_mid = q_mid.sub(c_mid).length_sq()
+                if d2_mid < best_d2 {
+                    best_d2 = d2_mid
+                    best_q = q_mid
+                    best_c = c_mid
+                }
+
+                if best_d2 < PLAYER_RADIUS * PLAYER_RADIUS {
+                    let dist = math.sqrtf(best_d2)
+                    let n = dist > 0.0001 ? best_q.sub(best_c).scale(1.0 / dist) : tri.normal
+                    let pen = PLAYER_RADIUS - dist
+                    // Edges above step height act like a wall; otherwise the round bottom rolls over railings
+                    let flat = math.Vec3.new(n.x, 0, n.z).length()
+                    if n.y > 0.0 && flat > 0.1 && best_q.y == seg_a.y && best_c.y - f.pos.y > STEP_HEIGHT {
+                        let dy = best_q.y - best_c.y
+                        pen = math.sqrtf(PLAYER_RADIUS * PLAYER_RADIUS - dy * dy) - flat * dist
+                        n = math.Vec3.new(n.x / flat, 0, n.z / flat)
+                    }
+                    f.pos = f.pos.add(n.scale(pen))
+                    seg_a = math.Vec3.new(f.pos.x, f.pos.y + PLAYER_RADIUS, f.pos.z)
+                    seg_b = math.Vec3.new(f.pos.x, f.pos.y + PLAYER_HEIGHT - PLAYER_RADIUS, f.pos.z)
+                    let vn = f.vel.dot(n)
+                    if vn < 0.0 {
+                        let vy = f.vel.y
+                        f.vel = f.vel.sub(n.scale(vn))
+                        // Only ramps turn running speed into climbing, never a wall or the edge of something flat
+                        let ramp = tri.normal.y > 0.62 && tri.normal.y < 0.99
+                        // Low lips get a small fixed hop, so running over them doesn't snag
+                        let hop: f32 = best_c.y - f.pos.y < 0.15 ? 2.5 : 0.0
+                        if !ramp && f.vel.y > vy : f.vel.y = math.minf(f.vel.y, math.maxf(vy, hop))
+                    }
+                    if n.y > 0.62 : f.on_ground = true
+                    pushed = true
+                }
+            }
+            if !pushed : break
+            iter++
+        }
+
+        // Safety floor clamp
+        if f.pos.y < -3.0 {
+            f.pos = math.Vec3.new(0.0, 1.0, 16.5)
+            f.vel = math.Vec3.zero()
+        }
+    }
+
+    /// Weapon pose in view space.
+    fn weapon_pose() math.Mat4 {
+        let k = math.DEG2RAD.to(f32)
+        let bob_x = math.cosf(this.you.bob_phase) * 0.014 * this.you.bob_amt
+        let bob_y = math.absf(math.sinf(this.you.bob_phase)) * 0.014 * this.you.bob_amt
+        let drop = this.you.switch_t * this.you.switch_t * 0.34
+        let at = this.you.weapon == WEAPON_SHOCK ? math.Vec3.new(0.40, -0.385, -0.50) : (this.you.weapon == WEAPON_ROCKET ? math.Vec3.new(0.44, -0.45, -0.64) : math.Vec3.new(0.52, -0.50, -0.70))
+        let yaw: f32 = this.you.weapon == WEAPON_SHOCK ? 12.0 : (this.you.weapon == WEAPON_ROCKET ? 15.0 : 17.0)
+        return math.Mat4.translate(math.Vec3.new(at.x + bob_x + this.sway_x, at.y - bob_y + this.sway_y - drop, at.z + this.you.recoil * 0.09))
+            .mul(math.Mat4.rotate_y((yaw + this.sway_x * 40.0) * k))
+            .mul(math.Mat4.rotate_x((8.0 + this.you.recoil * 5.5 - this.you.switch_t * 28.0) * k))
+            .mul(math.Mat4.rotate_z(4.0 * k))
+    }
+
+    fn muzzle_view_pos() math.Vec3 { return this.weapon_pose().transform_point(muzzle_tip(this.you.weapon)) }
+
+    /// Where the barrel tip appears in the world: the weapon's narrower lens is undone so beams leave the visible muzzle.
+    fn muzzle_world_pos(f: Fighter) math.Vec3 {
+        if !f.human : return this.held_weapon(f).transform_point(muzzle_tip(f.weapon))
+        let k = math.DEG2RAD.to(f32) * 0.5
+        let spread = math.tanf(WORLD_FOV * k) / math.tanf(WEAPON_FOV * k)
+        let v = this.muzzle_view_pos()
+        let fwd = f.forward_dir()
+        let right = f.right_dir()
+        let up = right.cross(fwd).normalized()
+        return f.eye_pos().add(right.scale(v.x * spread)).add(up.scale(v.y * spread)).add(fwd.scale(-v.z))
+    }
+
+    /// Projectiles leave from a point close to the aim line and are only drawn as if they came out of the barrel.
+    fn launch(f: Fighter, kind: int, spawn_shift: math.Vec3, vel: math.Vec3, life: f32, radius: f32, bounces: int (0)) {
+        let fwd = f.forward_dir()
+        let right = f.right_dir()
+        let up = right.cross(fwd).normalized()
+        let pos = f.eye_pos().add(fwd.scale(0.68)).add(right.scale(0.22)).sub(up.scale(0.16)).add(spawn_shift)
+        this.projectiles.append(Projectile {
+            kind: kind, owner: f, pos: pos, vel: vel, life: life, radius: radius, bounces: bounces
+            offset: this.muzzle_world_pos(f).sub(pos)
+        })
+    }
+
+    fn muzzle_flash(f: Fighter, color: math.Vec3) {
+        f.muzzle_t = 0.07
+        f.muzzle_color = color
+    }
+
+    /// Cooldown, weapon switching and firing.
+    + fn update_weapon(f: Fighter, dt: f32, input: InputState, bvh: math.Bvh, sfx: audio.SoundEngine) {
+        if f.fire_cd > 0.0 : f.fire_cd = math.maxf(0.0, f.fire_cd - dt)
+        // Weapon switch
+        if input.weapon_req >= 0 && input.weapon_req <= 2 && input.weapon_req != f.weapon {
+            f.weapon = input.weapon_req
+            f.fire_cd = 0.22
+            f.refire = 0.22
+            f.beam_early = 0.0
+            f.switch_t = 1.0
+            this.sound(f, sfx, audio.SFX_SWITCH, 0.55)
+        }
+
+        let left = f.fire_cd
+        if input.fire_primary && left <= f.beam_early {
+            f.beam_early = 0.0
+            this.fire_primary(f, bvh, sfx)
+        } else if input.fire_secondary && left <= 0.0 {
+            f.beam_early = 0.0
+            this.fire_secondary(f, sfx)
+        }
+        if f.fire_cd > left {
+            f.refire = f.fire_cd
+            f.grace_t = 0.0
+        }
+    }
+
+    fn fire_primary(f: Fighter, bvh: math.Bvh, sfx: audio.SoundEngine) {
+        let eye = f.eye_pos()
+        let fwd = f.forward_dir()
+        let muzzle = this.muzzle_world_pos(f)
+
+        if f.weapon == WEAPON_SHOCK {
+            f.fire_cd = 0.84
+            f.recoil = 0.85
+            if f.human : this.chroma_kick = 0.045
+            this.muzzle_flash(f, math.Vec3.new(9.0, 4.0, 22.0))
+            this.sound(f, sfx, audio.SFX_SHOCK_FIRE, 0.9)
+            this.add_temp_light(muzzle, 8.0, math.Vec3.new(0.60, 0.32, 1.0), 26.0, 0.12)
+
+            // Check if the beam hits a shock orb, anyone's -> SHOCK COMBO!!
+            let combo_idx: i32 = -1
+            let best_t: f32 = 160.0
+            let pi: uint = 0
+            while pi < this.projectiles.length {
+                let pr = this.projectiles.get(pi) ! { pi++; continue }
+                if pr.kind == PROJ_SHOCK_ORB {
+                    let to_orb = pr.pos.sub(eye)
+                    let proj = to_orb.dot(fwd)
+                    if proj > 0.5 && proj < best_t {
+                        let perp2 = to_orb.length_sq() - proj * proj
+                        if perp2 <= 0.85 * 0.85 {
+                            best_t = proj
+                            combo_idx = pi.to(i32)
+                        }
+                    }
+                }
+                pi++
+            }
+
+            if combo_idx >= 0 {
+                let orb = this.projectiles.get(combo_idx.to(uint)) ! return
+                let combo_pos = orb.pos
+                this.projectiles.remove(combo_idx.to(uint))
+                this.spawn_shock_beam(muzzle, combo_pos)
+                this.trigger_shock_combo(combo_pos, f, bvh, sfx)
+                return
+            }
+
+            // Whatever is first: the other fighter or the world
+            let hit = bvh.raycast(eye, fwd, 160.0)
+            let end_p = hit.hit ? hit.pos : eye.add(fwd.scale(160.0))
+            let hit_dist = hit.hit ? hit.t : 160.0
+
+            let foe = this.foe_of(f)
+            let t = foe.ray_hit(eye, fwd, hit_dist, 0.0)
+            if t >= 0.0 {
+                end_p = eye.add(fwd.scale(t))
+                this.spawn_sparks(end_p, fwd.neg(), math.Vec3.new(6.0, 3.0, 14.0), 20, 7.0)
+                this.damage(foe, DMG_SHOCK, f, sfx)
+            } else if hit.hit {
+                this.spawn_sparks(hit.pos.add(hit.normal.scale(0.05)), hit.normal, math.Vec3.new(5.0, 2.6, 12.0), 26, 7.5)
+                this.spawn_flash(hit.pos.add(hit.normal.scale(0.1)), math.Vec3.new(8.0, 3.5, 20.0), 0.9, 0.16)
+                this.spawn_smoke(hit.pos.add(hit.normal.scale(0.2)), hit.normal, math.Vec3.new(0.10, 0.07, 0.17), 5, 0.22, 1.0)
+                sfx.play_3d(audio.SFX_SPARK_HIT, hit.pos, this.you.eye_pos(), this.you.right_dir(), 0.7)
+                this.add_temp_light(hit.pos.add(hit.normal.scale(0.3)), 10.0, math.Vec3.new(0.60, 0.32, 1.0), 34.0, 0.22)
+            }
+            this.spawn_shock_beam(muzzle, end_p)
+        } else if f.weapon == WEAPON_ROCKET {
+            f.fire_cd = 0.81
+            f.recoil = 1.15
+            if f.human : this.chroma_kick = 0.055
+            this.muzzle_flash(f, math.Vec3.new(26.0, 12.0, 4.0))
+            this.sound(f, sfx, audio.SFX_ROCKET_FIRE, 0.8)
+            this.add_temp_light(muzzle, 10.0, math.Vec3.new(1.0, 0.52, 0.18), 34.0, 0.14)
+            this.launch(f, PROJ_ROCKET, math.Vec3.zero(), fwd.scale(34.0), 5.0, 0.22)
+        } else {
+            // Flak Cannon Primary: 9 superheated ricocheting shrapnel shards!
+            f.fire_cd = 0.81
+            f.recoil = 1.25
+            if f.human : this.chroma_kick = 0.06
+            this.muzzle_flash(f, math.Vec3.new(30.0, 18.0, 6.0))
+            this.sound(f, sfx, audio.SFX_FLAK_FIRE, 0.82)
+            this.add_temp_light(muzzle, 11.0, math.Vec3.new(1.0, 0.66, 0.26), 40.0, 0.12)
+            let right = f.right_dir()
+            let up = right.cross(fwd).normalized()
+            let k: int = 0
+            while k < 9 {
+                let sx = this.rand_signed() * 0.11
+                let sy = this.rand_signed() * 0.09
+                let dir = fwd.add(right.scale(sx)).add(up.scale(sy)).normalized()
+                this.launch(f, PROJ_FLAK_SHARD, math.Vec3.zero(), dir.scale(48.0 + this.randf() * 8.0), 1.6, 0.10, 3)
+                k++
+            }
+            this.spawn_sparks(muzzle, fwd, math.Vec3.new(12.0, 6.5, 1.6), 14, 9.0)
+            this.spawn_smoke(muzzle.add(fwd.scale(0.3)), fwd, math.Vec3.new(0.12, 0.11, 0.10), 4, 0.12, 0.6)
+        }
+    }
+
+    fn fire_secondary(f: Fighter, sfx: audio.SoundEngine) {
+        let fwd = f.forward_dir()
+        let right = f.right_dir()
+        let up = right.cross(fwd).normalized()
+        let muzzle = this.muzzle_world_pos(f)
+
+        if f.weapon == WEAPON_SHOCK {
+            f.fire_cd = 1.00
+            f.beam_early = 0.75   // the beam is ready after 0.25 s, for close combos
+            f.recoil = 0.65
+            this.muzzle_flash(f, math.Vec3.new(7.0, 4.5, 20.0))
+            this.sound(f, sfx, audio.SFX_SHOCK_ORB, 0.75)
+            this.add_temp_light(muzzle, 9.0, math.Vec3.new(0.55, 0.28, 1.0), 16.0, 0.14)
+            this.launch(f, PROJ_SHOCK_ORB, math.Vec3.zero(), fwd.scale(15.5), 5.5, 0.42)
+        } else if f.weapon == WEAPON_ROCKET {
+            // Tri-rocket spread volley!
+            f.fire_cd = 1.37
+            f.recoil = 1.55
+            if f.human : this.chroma_kick = 0.08
+            this.muzzle_flash(f, math.Vec3.new(30.0, 13.0, 4.0))
+            this.sound(f, sfx, audio.SFX_ROCKET_FIRE, 0.95)
+            this.add_temp_light(muzzle, 13.0, math.Vec3.new(1.0, 0.45, 0.12), 28.0, 0.18)
+            let offs: [f32 x 3] = { -0.055, 0.0, 0.055 }
+            let i: uint = 0
+            while i < 3 {
+                let dir = fwd.add(right.scale(offs[i])).normalized()
+                this.launch(f, PROJ_ROCKET, right.scale(offs[i] * 2.0), dir.scale(32.0), 5.0, 0.22)
+                i++
+            }
+        } else {
+            // Flak Shell (lobbed grenade that bursts into 12 bouncing shrapnel shards!)
+            f.fire_cd = 0.85
+            f.recoil = 1.35
+            this.muzzle_flash(f, math.Vec3.new(20.0, 11.0, 4.0))
+            this.sound(f, sfx, audio.SFX_FLAK_LOB, 0.85)
+            this.add_temp_light(muzzle, 10.0, math.Vec3.new(1.0, 0.65, 0.18), 22.0, 0.14)
+            this.launch(f, PROJ_FLAK_SHELL, math.Vec3.zero(), fwd.scale(23.0).add(up.scale(4.5)), 4.0, 0.18)
+        }
+    }
+
+    // MASSIVE UT3 SHOCK COMBO: violet implosion + expanding shockwave ring + 160 swirling plasma sparks + radial blast!
+    fn trigger_shock_combo(center: math.Vec3, by: Fighter, bvh: math.Bvh, sfx: audio.SoundEngine) {
+        sfx.play_3d(audio.SFX_SHOCK_COMBO, center, this.you.eye_pos(), this.you.right_dir(), 1.0)
+        this.add_temp_light(center, 26.0, math.Vec3.new(0.58, 0.30, 1.0), 120.0, 0.70)
+        this.flash_t = 0.28
+        this.flash_color = math.Vec3.new(0.55, 0.22, 0.95)
+        this.chroma_kick = 0.14
+
+        this.spawn_smoke(center, math.Vec3.up(), math.Vec3.new(0.17, 0.15, 0.30), 8, 1.15, 3.4)
+        this.spawn_ring(center, math.Vec3.new(3.0, 1.4, 8.0), 0.6, 15.0, 0.45)
+        this.spawn_flash(center, math.Vec3.new(8.0, 3.6, 20.0), 3.4, 0.26)
+        this.spawn_particle(Particle {
+            pos: center, vel: math.Vec3.zero(), color: math.Vec3.new(3.6, 1.5, 9.5),
+            size: 1.8, grow: 4.0, life: 0.45, max_life: 0.45, kind: KIND_GLOW
+        })
+
+        // Arcs of lightning whipping out of the core
+        let k: int = 0
+        while k < 18 {
+            let dir = math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed()).normalized()
+            let life = 0.14 + this.randf() * 0.34
+            this.spawn_particle(Particle {
+                pos: center.add(dir.scale(0.2)), end_pos: center.add(dir.scale(2.2 + this.randf() * 3.2)), vel: math.Vec3.zero()
+                color: math.Vec3.new(5.0, 2.4, 14.0), size: 0.45, life: life, max_life: life, kind: KIND_LIGHTNING
+            })
+            k++
+        }
+
+        // Violet and cyan plasma sparks
+        let i: int = 0
+        while i < 140 {
+            let dir = math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed()).normalized()
+            let spd = 6.0 + this.randf() * 18.0
+            this.spawn_particle(Particle {
+                pos: center.add(dir.scale(0.3))
+                vel: dir.scale(spd)
+                color: i % 3 == 0 ? math.Vec3.new(1.6, 7.0, 16.0) : math.Vec3.new(8.0, 3.0, 18.0)
+                size: 0.06 + this.randf() * 0.09
+                life: 0.45 + this.randf() * 0.55
+                max_life: 1.0
+                gravity: 6.5
+                bounce: true
+                kind: KIND_GLOW
+            })
+            i++
+        }
+
+        this.apply_radial_blast(center, 9.5, DMG_COMBO, 14.0, by, bvh, sfx)
+    }
+
+    fn trigger_explosion(center: math.Vec3, normal: math.Vec3, radius: f32, dmg: f32, push: f32, by: Fighter, bvh: math.Bvh, sfx: audio.SoundEngine) {
+        sfx.play_3d(audio.SFX_EXPLOSION, center, this.you.eye_pos(), this.you.right_dir(), 0.95)
+        this.add_temp_light(center.add(normal.scale(0.7)), 22.0, math.Vec3.new(1.0, 0.48, 0.14), 95.0, 0.50)
+        let d_player = center.sub(this.you.eye_pos()).length()
+        if d_player < 12.0 {
+            this.flash_t = math.maxf(this.flash_t, (1.0 - d_player / 12.0) * 0.16)
+            this.flash_color = math.Vec3.new(1.0, 0.45, 0.1)
+            this.chroma_kick = math.maxf(this.chroma_kick, (1.0 - d_player / 12.0) * 0.10)
+        }
+
+        // Back to front: smoke, fireball, shockwave, sparks, flash
+        let k = radius / 6.8
+        let mid = center.add(normal.scale(0.45 * k))
+        this.spawn_smoke(mid, normal, math.Vec3.new(0.085, 0.075, 0.070), 14, 0.75 * k, 3.4 * k)
+        let s: int = 0
+        while s < 15 {
+            let dir = math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed()).add(normal.scale(0.55)).normalized()
+            let life = 0.30 + this.randf() * 0.42
+            this.spawn_particle(Particle {
+                pos: mid.add(dir.scale(0.35 * k))
+                vel: dir.scale((2.0 + this.randf() * 5.5) * k)
+                color: math.Vec3.one().scale(1.6 + this.randf() * 1.6)
+                size: (0.50 + this.randf() * 0.60) * k
+                grow: 2.4 * k
+                life: life
+                max_life: life
+                gravity: -1.6
+                kind: KIND_FIRE
+            })
+            s++
+        }
+        this.spawn_ring(mid, math.Vec3.new(1.6, 0.9, 0.45), 0.5, 13.0 * k, 0.28)
+        this.spawn_sparks(center.add(normal.scale(0.15)), normal, math.Vec3.new(16.0, 7.0, 1.6), 75, 15.0)
+        this.spawn_flash(mid, math.Vec3.new(26.0, 13.0, 5.0), 3.0 * k, 0.12)
+
+        this.apply_radial_blast(center.add(normal.scale(0.15)), radius, dmg, push, by, bvh, sfx)
+    }
+
+    // Pushes both fighters and hurts the one who didn't cause it; walls shield you
+    fn apply_radial_blast(center: math.Vec3, radius: f32, dmg: f32, push: f32, by: Fighter, bvh: math.Bvh, sfx: audio.SoundEngine) {
+        each Array[Fighter]{ this.you, this.bot } as f {
+            if !f.alive() : continue
+            let to_f = f.pos.add(math.Vec3.new(0, 0.9, 0)).sub(center)
+            let pd = to_f.length()
+            if pd >= radius || pd < 0.01 : continue
+            if !sees(bvh, center, f.chest()) && !sees(bvh, center, f.eye_pos()) && !sees(bvh, center, f.pos.add(math.Vec3.new(0, 0.3, 0))) : continue
+            let fall = 1.0 - pd / radius
+            let dir = to_f.scale(1.0 / pd)
+            f.vel = f.vel.add(dir.scale(push * fall))
+            if dir.y > -0.2 : f.vel.y += 3.5 * fall
+            f.on_ground = false
+            let hurt = dmg * (1.0 - f.distance_to(center) / (radius * 0.72))
+            if f.human != by.human && hurt > 1.0 : this.damage(f, hurt, by, sfx)
+        }
+    }
+
+    fn update_projectiles(dt: f32, bvh: math.Bvh, sfx: audio.SoundEngine) {
+        let pi: uint = 0
+        while pi < this.projectiles.length {
+            let pr = this.projectiles.get(pi) ! break
+            pr.life -= dt
+            pr.age += dt
+            if pr.life <= 0.0 {
+                this.projectiles.remove(pi)
+                continue
+            }
+
+            if pr.kind == PROJ_FLAK_SHELL {
+                pr.vel.y -= 17.5 * dt
+            } else if pr.kind == PROJ_FLAK_SHARD {
+                pr.vel.y -= 9.0 * dt
+            }
+
+            let step = pr.vel.scale(dt)
+            let step_len = step.length()
+            let dir = step_len > 0.0001 ? step.scale(1.0 / step_len) : math.Vec3.new(0, 0, -1)
+
+            // The other fighter or the world, whichever comes first
+            let hit = bvh.raycast(pr.pos, dir, step_len + 0.08)
+            let foe = this.foe_of(pr.owner)
+            let t = foe.ray_hit(pr.pos, dir, step_len, pr.radius)
+            if t >= 0.0 && (!hit.hit || t <= hit.t) {
+                let at = pr.pos.add(dir.scale(t))
+                if pr.kind == PROJ_ROCKET {
+                    this.trigger_explosion(at, dir.neg(), 6.8, DMG_ROCKET, 12.5, pr.owner, bvh, sfx)
+                } else if pr.kind == PROJ_SHOCK_ORB {
+                    this.spawn_sparks(at, dir.neg(), math.Vec3.new(6.0, 3.0, 14.0), 32, 9.0)
+                    this.add_temp_light(at, 12.0, math.Vec3.new(0.65, 0.25, 1.0), 22.0, 0.22)
+                    this.damage(foe, DMG_ORB, pr.owner, sfx)
+                } else if pr.kind == PROJ_FLAK_SHELL {
+                    this.detonate_flak_shell(at, dir.neg(), pr.owner, bvh, sfx)
+                } else {
+                    this.spawn_sparks(at, dir.neg(), math.Vec3.new(14.0, 7.0, 1.6), 10, 8.0)
+                    this.damage(foe, DMG_SHARD, pr.owner, sfx)
+                }
+                this.projectiles.remove(pi)
+                continue
+            }
+            if hit.hit {
+                if pr.kind == PROJ_ROCKET {
+                    this.trigger_explosion(hit.pos, hit.normal, 6.8, DMG_ROCKET, 12.5, pr.owner, bvh, sfx)
+                    this.projectiles.remove(pi)
+                    continue
+                } else if pr.kind == PROJ_SHOCK_ORB {
+                    this.spawn_sparks(hit.pos.add(hit.normal.scale(0.1)), hit.normal, math.Vec3.new(6.0, 3.0, 14.0), 35, 8.5)
+                    this.spawn_flash(hit.pos.add(hit.normal.scale(0.2)), math.Vec3.new(8.0, 4.0, 22.0), 1.6, 0.20)
+                    sfx.play_3d(audio.SFX_SPARK_HIT, hit.pos, this.you.eye_pos(), this.you.right_dir(), 0.85)
+                    this.add_temp_light(hit.pos.add(hit.normal.scale(0.3)), 12.0, math.Vec3.new(0.65, 0.25, 1.0), 24.0, 0.24)
+                    this.projectiles.remove(pi)
+                    continue
+                } else if pr.kind == PROJ_FLAK_SHELL {
+                    this.detonate_flak_shell(hit.pos, hit.normal, pr.owner, bvh, sfx)
+                    this.projectiles.remove(pi)
+                    continue
+                } else if pr.kind == PROJ_FLAK_SHARD {
+                    if pr.bounces > 0 {
+                        // Ricochet off metallic walls with spark burst + metallic ping!
+                        pr.bounces--
+                        let vn = pr.vel.dot(hit.normal)
+                        pr.vel = pr.vel.sub(hit.normal.scale(2.0 * vn)).scale(0.84)
+                        pr.pos = hit.pos.add(hit.normal.scale(0.08))
+                        this.spawn_sparks(pr.pos, hit.normal, math.Vec3.new(14.0, 7.5, 1.8), 9, 8.5)
+                        if this.ricochet_cd <= 0.0 {   // a full spread lands at once: thin it out
+                            this.ricochet_cd = 0.022
+                            sfx.play_3d(audio.SFX_RICOCHET, pr.pos, this.you.eye_pos(), this.you.right_dir(), 0.42)
+                        }
+                        pi++
+                        continue
+                    } else {
+                        this.spawn_sparks(hit.pos, hit.normal, math.Vec3.new(12.0, 5.5, 1.2), 7, 6.0)
+                        this.projectiles.remove(pi)
+                        continue
+                    }
+                }
+            }
+
+            pr.pos = pr.pos.add(step)
+
+            // Spawn projectile trails
+            pr.trail_accum += dt
+            if pr.kind == PROJ_ROCKET && pr.trail_accum >= 0.015 {
+                pr.trail_accum = 0.0
+                this.spawn_particle(Particle {
+                    pos: pr.drawn_pos(), vel: math.Vec3.new(this.rand_signed() * 0.4, 0.35, this.rand_signed() * 0.4),
+                    color: math.Vec3.new(0.15, 0.135, 0.125), size: 0.16, grow: 0.55, life: 0.95, max_life: 0.95, kind: KIND_SMOKE
+                })
+                this.spawn_particle(Particle {
+                    pos: pr.drawn_pos(), vel: pr.vel.scale(0.10), color: math.Vec3.one().scale(3.0),
+                    size: 0.20, grow: -0.6, life: 0.16, max_life: 0.16, kind: KIND_FIRE
+                })
+            } else if pr.kind == PROJ_SHOCK_ORB && pr.trail_accum >= 0.025 {
+                pr.trail_accum = 0.0
+                this.spawn_particle(Particle {
+                    pos: pr.drawn_pos().add(math.Vec3.new(this.rand_signed() * 0.22, this.rand_signed() * 0.22, this.rand_signed() * 0.22))
+                    vel: math.Vec3.new(this.rand_signed() * 0.8, this.rand_signed() * 0.8, this.rand_signed() * 0.8)
+                    color: math.Vec3.new(5.0, 2.4, 12.0), size: 0.06, life: 0.34, max_life: 0.34, kind: KIND_GLOW
+                })
+            } else if pr.kind == PROJ_FLAK_SHARD && pr.trail_accum >= 0.018 {
+                pr.trail_accum = 0.0
+                this.spawn_particle(Particle {
+                    pos: pr.drawn_pos(), vel: pr.vel.scale(0.05), color: math.Vec3.new(9.0, 3.8, 0.8),
+                    size: 0.05, life: 0.13, max_life: 0.13, kind: KIND_GLOW
+                })
+            }
+            pi++
+        }
+    }
+
+    + fn damage(f: Fighter, dmg: f32, by: Fighter, sfx: audio.SoundEngine) {
+        if !f.alive() || f.grace_t > 0.0 : return
+        f.health -= dmg
+        f.unhurt_t = 0.0
+        f.hit_flash = 0.14
+        f.hurt_t = 1.0
+        f.hurt_from = by.pos
+        if f.human {
+            this.flash_t = 0.22
+            this.flash_color = math.Vec3.new(1.0, 0.06, 0.03)
+            this.chroma_kick = math.maxf(this.chroma_kick, 0.05)
+        } else {
+            this.hitmarker_t = 0.18
+        }
+        if f.health > 0.0 {
+            if f.human : sfx.play(audio.SFX_HURT, 0.7)
+            else : sfx.play(audio.SFX_HIT, 0.5)
+            return
+        }
+        f.health = 0.0
+        f.dead_t = DEAD_TIME
+        by.frags++
+        if f.human {
+            this.flash_t = 0.6
+            sfx.play(audio.SFX_DEATH, 0.9)
+        } else {
+            this.break_apart(f, f.pos.sub(by.pos), sfx)
+        }
+    }
+
+    // Recharging, dying and coming back
+    fn update_health(f: Fighter, dt: f32, sfx: audio.SoundEngine) {
+        f.hurt_t = math.maxf(0.0, f.hurt_t - dt * 1.2)
+        f.hit_flash = math.maxf(0.0, f.hit_flash - dt)
+        f.grace_t = math.maxf(0.0, f.grace_t - dt)
+        if f.dead_t > 0.0 {
+            f.dead_t -= dt
+            if f.dead_t <= 0.0 : this.respawn(f, sfx)
+            return
+        }
+        f.unhurt_t += dt
+        if f.unhurt_t > REGEN_DELAY : f.health = math.minf(MAX_HEALTH, f.health + REGEN_RATE * dt)
+    }
+
+    // Back in at one of the three spawn points farthest from the opponent
+    fn respawn(f: Fighter, sfx: audio.SoundEngine) {
+        let foe = this.foe_of(f)
+        let points = Game.spawn_points()
+        let pick = (this.randf() * 3.0).to(int)
+        let round: int = 0
+        while round <= pick {
+            let best: f32 = -1.0
+            let bi: uint = 0
+            let i: uint = 0
+            while i < points.length {
+                let p = points.get(i) ! break
+                let d = p.sub(foe.pos).length()
+                if d > best {
+                    best = d
+                    bi = i
+                }
+                i++
+            }
+            f.pos = points.get(bi) ! f.pos
+            points.remove(bi)
+            round++
+        }
+        f.vel = math.Vec3.zero()
+        f.yaw = math.atan2f(f.pos.x, f.pos.z)   // towards the reactor
+        f.pitch = -0.06
+        f.health = MAX_HEALTH
+        f.dead_t = 0.0
+        f.hurt_t = 0.0
+        f.grace_t = SPAWN_GRACE
+        f.unhurt_t = 0.0
+        f.fire_cd = 0.0
+        f.beam_early = 0.0
+        f.air_time = 0.0
+        if f.human {
+            this.flash_t = 0.0
+            sfx.play(audio.SFX_RESPAWN, 0.6)
+        } else {
+            this.brain = Brain {}
+            sfx.play_3d(audio.SFX_RESPAWN, f.chest(), this.you.eye_pos(), this.you.right_dir(), 0.7)
+            this.spawn_ring(f.chest(), math.Vec3.new(1.0, 9.0, 4.5), 0.3, 5.5, 0.35)
+            this.spawn_flash(f.chest(), math.Vec3.new(3.0, 24.0, 11.0), 1.6, 0.25)
+        }
+    }
+
+    fn detonate_flak_shell(center: math.Vec3, normal: math.Vec3, by: Fighter, bvh: math.Bvh, sfx: audio.SoundEngine) {
+        this.trigger_explosion(center, normal, 5.0, DMG_SHELL, 9.5, by, bvh, sfx)
+        let k: int = 0
+        while k < 12 {
+            let dir = normal.add(math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed()).scale(0.95)).normalized()
+            this.projectiles.append(Projectile {
+                kind: PROJ_FLAK_SHARD
+                owner: by
+                pos: center.add(normal.scale(0.18))
+                vel: dir.scale(34.0 + this.randf() * 14.0)
+                life: 1.2
+                bounces: 2
+                radius: 0.10
+            })
+            k++
+        }
+    }
+
+    fn spawn_particle(p: Particle) {
+        if this.particles.length < gfx.MAX_PARTICLES {
+            p.seed = this.randf()
+            this.particles.append(p)
+        }
+    }
+
+    fn spawn_beam(start: math.Vec3, end_p: math.Vec3, color: math.Vec3, width: f32, life: f32) {
+        this.spawn_particle(Particle {
+            pos: start, end_pos: end_p, vel: math.Vec3.zero(),
+            color: color, size: width, life: life, max_life: life, kind: KIND_BEAM
+        })
+    }
+
+    fn spawn_shock_beam(start: math.Vec3, end_p: math.Vec3) {
+        this.spawn_beam(start, end_p, math.Vec3.new(3.4, 1.6, 9.0), 0.20, 0.30)
+        this.spawn_particle(Particle {
+            pos: start, end_pos: end_p, vel: math.Vec3.zero(),
+            color: math.Vec3.new(3.0, 1.6, 9.0), size: 0.34, life: 0.18, max_life: 0.18, kind: KIND_LIGHTNING
+        })
+    }
+
+    fn spawn_flash(pos: math.Vec3, color: math.Vec3, size: f32, life: f32) {
+        this.spawn_particle(Particle { pos: pos, vel: math.Vec3.zero(), color: color, size: size, life: life, max_life: life, kind: KIND_FLASH })
+    }
+
+    fn spawn_ring(pos: math.Vec3, color: math.Vec3, size: f32, grow: f32, life: f32) {
+        this.spawn_particle(Particle { pos: pos, vel: math.Vec3.zero(), color: color, size: size, grow: grow, life: life, max_life: life, kind: KIND_RING })
+    }
+
+    fn spawn_smoke(pos: math.Vec3, dir: math.Vec3, color: math.Vec3, count: int, size: f32, speed: f32) {
+        let i: int = 0
+        while i < count {
+            let d = math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed()).add(dir.scale(0.7)).normalized()
+            let life = 0.8 + this.randf() * 1.1
+            this.spawn_particle(Particle {
+                pos: pos.add(d.scale(size * 0.5))
+                vel: d.scale(speed * (0.3 + this.randf() * 0.7))
+                color: color.scale(0.8 + this.randf() * 0.4)
+                size: size * (0.7 + this.randf() * 0.6)
+                grow: size * 1.2
+                life: life
+                max_life: life
+                gravity: -0.5
+                kind: KIND_SMOKE
+            })
+            i++
+        }
+    }
+
+    fn spawn_sparks(origin: math.Vec3, normal: math.Vec3, color: math.Vec3, count: int, speed: f32) {
+        let i: int = 0
+        while i < count {
+            let rnd = math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed())
+            let dir = normal.scale(0.65).add(rnd).normalized()
+            let spd = speed * (0.35 + this.randf() * 0.85)
+            this.spawn_particle(Particle {
+                pos: origin
+                vel: dir.scale(spd)
+                color: color
+                size: 0.030 + this.randf() * 0.045
+                life: 0.25 + this.randf() * 0.45
+                max_life: 0.70
+                gravity: 14.5
+                bounce: true
+                kind: 0.0
+            })
+            i++
+        }
+    }
+
+    fn add_temp_light(pos: math.Vec3, radius: f32, color: math.Vec3, intensity: f32, life: f32) {
+        this.temp_lights.append(TempLight {
+            pos: pos, radius: radius, color: color, intensity: intensity, life: life, max_life: life
+        })
+    }
+
+    fn update_particles(dt: f32) {
+        let i: uint = 0
+        while i < this.particles.length {
+            let p = this.particles.get(i) ! break
+            p.life -= dt
+            if p.life <= 0.0 {
+                this.particles.remove(i)
+                continue
+            }
+            if p.kind != KIND_BEAM && p.kind != KIND_LIGHTNING {
+                p.vel.y -= p.gravity * dt
+                p.pos = p.pos.add(p.vel.scale(dt))
+                if p.kind > 0.5 : p.vel = p.vel.scale(math.maxf(0.0, 1.0 - dt * 2.6))   // smoke and fire drag
+                if p.bounce && p.pos.y < 0.06 {
+                    p.pos.y = 0.06
+                    p.vel.y = math.absf(p.vel.y) * 0.55
+                    p.vel.x *= 0.76
+                    p.vel.z *= 0.76
+                }
+                p.size += p.grow * dt
+            }
+            i++
+        }
+    }
+
+    fn update_temp_lights(dt: f32) {
+        let i: uint = 0
+        while i < this.temp_lights.length {
+            let l = this.temp_lights.get(i) ! break
+            l.life -= dt
+            if l.life <= 0.0 {
+                this.temp_lights.remove(i)
+            } else {
+                i++
+            }
+        }
+    }
+
+    // Continuous sounds: hall, reactor, and the nearest rocket and orb.
+    fn update_loops(sfx: audio.SoundEngine) {
+        let eye = this.you.eye_pos()
+        let right = this.you.right_dir()
+        sfx.set_loop(audio.LOOP_AMBIENCE, 0.20)
+        sfx.set_loop_3d(audio.LOOP_REACTOR, math.Vec3.new(0, 4.0, 0), eye, right, 0.35)
+
+        let best: [f32 x 2] = { 1.0e9, 1.0e9 }
+        let at: [math.Vec3 x 2] = { eye, eye }
+        each this.projectiles as pr {
+            if pr.kind != PROJ_ROCKET && pr.kind != PROJ_SHOCK_ORB : continue
+            let k: uint = pr.kind == PROJ_ROCKET ? 0 : 1
+            let d = pr.pos.sub(eye).length_sq()
+            if d < best[k] {
+                best[k] = d
+                at[k] = pr.pos
+            }
+        }
+        sfx.set_loop_3d(audio.LOOP_ROCKET, at[0], eye, right, best[0] < 1.0e8 ? 0.7 : 0.0)
+        sfx.set_loop_3d(audio.LOOP_ORB, at[1], eye, right, best[1] < 1.0e8 ? 0.6 : 0.0)
+    }
+
+    fn add_particle(list: Array[gfx.ParticleInstance], pos: math.Vec3, size: f32, color: math.Vec3, life: f32, vel: math.Vec3, kind: f32) {
+        list.append(gfx.ParticleInstance {
+            pos_size: math.Vec4.from_vec3(pos, size)
+            color_glow: math.Vec4.from_vec3(color, life)
+            vel_type: math.Vec4.from_vec3(vel, kind)
+        })
+    }
+
+    // Populates the GPU FrameScene for this frame.
+    + fn build_frame(scene: gfx.FrameScene, arena: world.ArenaAssets, aspect: f32) {
+        scene.clear()
+        let eye = this.you.eye_pos()
+        let fwd = this.you.forward_dir()
+        let right = this.you.right_dir()
+        let up = right.cross(fwd).normalized()
+        let rad = math.DEG2RAD.to(f32)
+
+        // A dead player lies on their side
+        let roll = this.you.fallen() * 0.55
+        let up0 = up
+        up = up0.scale(math.cosf(roll)).add(right.scale(math.sinf(roll)))
+        right = right.scale(math.cosf(roll)).sub(up0.scale(math.sinf(roll)))
+
+        scene.view = math.Mat4.look_at_rh(eye, eye.add(fwd), up)
+        scene.proj = math.Mat4.perspective_rh(WORLD_FOV * rad, aspect, 0.06, 220.0)
+        scene.weapon_proj = math.Mat4.perspective_rh(WEAPON_FOV * rad, aspect, 0.03, 10.0)
+        scene.cam_pos = eye
+        scene.cam_right = right
+        scene.cam_up = up
+        scene.time = this.time
+        scene.chroma_kick = this.chroma_kick
+        scene.flash_amount = this.flash_t * 0.22
+        scene.flash_color = this.flash_color
+        let pulse = 0.90 + 0.10 * math.sinf(this.time * 3.8) + 0.05 * math.sinf(this.time * 23.0)
+        scene.reactor_pulse = pulse
+
+        each arena.statics as &item : scene.draws.append(item)
+
+        // Reactor: three gimbal rings around the plasma column; its lightning jumps to a new angle ~14x a second
+        let ring_y: [f32 x 3] = { 3.6, 5.9, 8.2 }
+        let t = this.time
+        let i: uint = 0
+        while i < 3 {
+            let dir: f32 = i == 1 ? -1.0 : 1.0
+            let ring = math.Mat4.translate(math.Vec3.new(0, ring_y[i] + 0.10 * math.sinf(t * 1.3 + i.to(f32) * 2.0), 0))
+                .mul(math.Mat4.rotate_y(t * (0.55 + 0.2 * i.to(f32)) * dir))
+                .mul(math.Mat4.rotate_x(0.24 + 0.12 * math.sinf(t * 0.7 + i.to(f32))))
+            scene.draws.append(gfx.DrawItem { mesh: arena.mesh_ring, mat: arena.mat_ring, model: ring })
+            i++
+        }
+        scene.draws.append(gfx.DrawItem {
+            mesh: arena.mesh_plasma, mat: arena.mat_glow, pass: gfx.PASS_EMISSIVE, cast_shadow: false
+            model: math.Mat4.rotate_y((t * 14.0).to(int).to(f32) * 2.4)
+            tint: math.Vec3.one().scale(pulse * 0.6)
+        })
+
+        let li: uint = 0
+        each arena.static_lights as l {
+            let lamp = l
+            if li < 3 : lamp.intensity *= pulse
+            scene.static_lights.append(lamp)
+            li++
+        }
+
+        this.draw_bot(scene, arena)
+
+        each this.projectiles as pr {
+            let at = pr.drawn_pos()
+            if pr.kind == PROJ_SHOCK_ORB {
+                scene.add_light(at, 15.0, math.Vec3.new(0.58, 0.32, 1.0), 34.0)
+                this.add_particle(scene.particles, at, 1.15 + 0.10 * math.sinf(t * 24.0), math.Vec3.new(4.0, 2.0, 11.0), 1.0, math.Vec3.zero(), KIND_GLOW)
+                this.add_particle(scene.particles, at, 0.85, math.Vec3.new(5.0, 3.0, 14.0), 0.8, math.Vec3.new(t * 0.8, 0, 0), KIND_FLASH)
+                let k: int = 0
+                while k < 5 {
+                    let dir = math.Vec3.new(this.rand_signed(), this.rand_signed(), this.rand_signed()).normalized()
+                    this.add_particle(scene.particles, at, 0.14, math.Vec3.new(4.0, 2.2, 11.0), 0.9, at.add(dir.scale(0.55 + 0.35 * this.randf())), KIND_LIGHTNING)
+                    k++
+                }
+            } else if pr.kind == PROJ_ROCKET {
+                scene.add_light(at, 14.0, math.Vec3.new(1.0, 0.48, 0.16), 30.0)
+                this.add_particle(scene.particles, at, 0.55, math.Vec3.new(12.0, 5.5, 1.6), 1.0, math.Vec3.zero(), KIND_GLOW)
+                this.add_particle(scene.particles, at, 0.70, math.Vec3.new(14.0, 7.0, 2.4), 0.8, math.Vec3.new(t * 9.0, 0, 0), KIND_FLASH)
+            } else if pr.kind == PROJ_FLAK_SHELL {
+                scene.add_light(at, 11.0, math.Vec3.new(1.0, 0.66, 0.24), 20.0)
+                this.add_particle(scene.particles, at, 0.45, math.Vec3.new(14.0, 7.5, 2.0), 1.0, math.Vec3.zero(), KIND_GLOW)
+            } else {
+                this.add_particle(scene.particles, at, 0.10, math.Vec3.new(22.0, 11.0, 2.8), 1.0, pr.vel, KIND_GLOW)
+            }
+        }
+
+        each this.temp_lights as tl {
+            let fade = math.clampf(tl.life / tl.max_life, 0.0, 1.0)
+            scene.add_light(tl.pos, tl.radius, tl.color, tl.intensity * fade * fade, 0.6)
+        }
+
+        each this.particles as p {
+            let life = math.clampf(p.life / p.max_life, 0.0, 1.0)
+            let line = p.kind == KIND_BEAM || p.kind == KIND_LIGHTNING
+            let extra = line ? p.end_pos : (p.kind == KIND_GLOW ? p.vel : math.Vec3.new(p.seed, 0, 0))
+            this.add_particle(scene.particles, p.pos, p.size, p.color, life, extra, p.kind)
+        }
+
+        // First-person weapon and its muzzle flash
+        if this.you.dead_t <= 0.0 {
+            let cam_world = scene.view.inverse()
+            let wi = this.you.weapon.to(uint)
+            scene.draws.append(gfx.DrawItem {
+                mesh: arena.weapon_meshes.get(wi) ! arena.mesh_ring
+                mat: arena.weapon_mats.get(wi) ! arena.mat_ring
+                model: cam_world.mul(this.weapon_pose())
+                pass: gfx.PASS_VIEWMODEL
+                cast_shadow: false
+            })
+            if this.you.muzzle_t > 0.0 {
+                let life = this.you.muzzle_t / 0.07
+                this.add_particle(scene.vm_particles, cam_world.transform_point(this.muzzle_view_pos()), 0.30 + 0.12 * life, this.you.muzzle_color, life, math.Vec3.new(t * 31.0, 0, 0), KIND_FLASH)
+            }
+        }
+
+        this.build_hud(scene, aspect)
+    }
+}
+
+fn sees(bvh: math.Bvh, from: math.Vec3, to: math.Vec3) bool {
+    let d = to.sub(from)
+    let len = d.length()
+    return len < 0.02 || !bvh.raycast(from, d.scale(1.0 / len), len).hit
+}
+
+// Barrel tip in the weapon's own space
+fn muzzle_tip(weapon: int) math.Vec3 {
+    return math.Vec3.new(0, 0, weapon == WEAPON_SHOCK ? -1.05 : (weapon == WEAPON_ROCKET ? -0.96 : -0.85))
+}

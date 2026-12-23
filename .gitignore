@@ -1,0 +1,8 @@
+valk-3d-game
+debug/
+assets/shaders/*.spv
+tools/art/ph/
+tools/art/gen/out/
+__pycache__/
+tools/art/rec/
+vendor/

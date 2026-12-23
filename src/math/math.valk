@@ -1,0 +1,659 @@
+use valk.math as vm
+
++ value PI (3.14159265358979323846)
++ value TAU (6.28318530717958647692)
++ value DEG2RAD (0.01745329251994329577)
+
++ fn clampf(v: f32, lo: f32, hi: f32) f32 {
+    if v < lo : return lo
+    if v > hi : return hi
+    return v
+}
+
++ fn lerpf(a: f32, b: f32, t: f32) f32 {
+    return a + (b - a) * t
+}
+
++ fn minf(a: f32, b: f32) f32 {
+    return a < b ? a : b
+}
+
++ fn maxf(a: f32, b: f32) f32 {
+    return a > b ? a : b
+}
+
++ fn absf(v: f32) f32 {
+    return v < 0.0 ? -v : v
+}
+
++ fn sinf(v: f32) f32 {
+    return vm.sin(v.to(float)).to(f32)
+}
+
++ fn cosf(v: f32) f32 {
+    return vm.cos(v.to(float)).to(f32)
+}
+
++ fn tanf(v: f32) f32 {
+    return vm.tan(v.to(float)).to(f32)
+}
+
++ fn sqrtf(v: f32) f32 {
+    return vm.sqrt(v.to(float)).to(f32)
+}
+
++ fn atan2f(y: f32, x: f32) f32 {
+    return vm.atan2(y.to(float), x.to(float)).to(f32)
+}
+
++ struct Vec2 {
+    + x: f32 (0)
+    + y: f32 (0)
+
+    + static fn new(x: f32, y: f32) Vec2 { return .{ x: x, y: y } }
+    + fn add(o: Vec2) Vec2 { return .{ x: this.x + o.x, y: this.y + o.y } }
+    + fn sub(o: Vec2) Vec2 { return .{ x: this.x - o.x, y: this.y - o.y } }
+    + fn scale(s: f32) Vec2 { return .{ x: this.x * s, y: this.y * s } }
+}
+
++ struct Vec3 {
+    + x: f32 (0)
+    + y: f32 (0)
+    + z: f32 (0)
+
+    + static fn new(x: f32, y: f32, z: f32) Vec3 { return .{ x: x, y: y, z: z } }
+    + static fn zero() Vec3 { return .{ x: 0, y: 0, z: 0 } }
+    + static fn one() Vec3 { return .{ x: 1, y: 1, z: 1 } }
+    + static fn up() Vec3 { return .{ x: 0, y: 1, z: 0 } }
+
+    + fn add(o: Vec3) Vec3 { return .{ x: this.x + o.x, y: this.y + o.y, z: this.z + o.z } }
+    + fn sub(o: Vec3) Vec3 { return .{ x: this.x - o.x, y: this.y - o.y, z: this.z - o.z } }
+    + fn mul(o: Vec3) Vec3 { return .{ x: this.x * o.x, y: this.y * o.y, z: this.z * o.z } }
+    + fn scale(s: f32) Vec3 { return .{ x: this.x * s, y: this.y * s, z: this.z * s } }
+    + fn neg() Vec3 { return .{ x: -this.x, y: -this.y, z: -this.z } }
+
+    + fn dot(o: Vec3) f32 {
+        return this.x * o.x + this.y * o.y + this.z * o.z
+    }
+
+    + fn cross(o: Vec3) Vec3 {
+        return .{
+            x: this.y * o.z - this.z * o.y
+            y: this.z * o.x - this.x * o.z
+            z: this.x * o.y - this.y * o.x
+        }
+    }
+
+    + fn length_sq() f32 {
+        return this.x * this.x + this.y * this.y + this.z * this.z
+    }
+
+    + fn length() f32 {
+        return sqrtf(this.length_sq())
+    }
+
+    + fn normalized() Vec3 {
+        let len = this.length()
+        if len < 0.000001 : return .{ x: 0, y: 0, z: 0 }
+        let inv = 1.0 / len
+        return .{ x: this.x * inv, y: this.y * inv, z: this.z * inv }
+    }
+
+    + fn lerp(o: Vec3, t: f32) Vec3 {
+        return .{
+            x: lerpf(this.x, o.x, t)
+            y: lerpf(this.y, o.y, t)
+            z: lerpf(this.z, o.z, t)
+        }
+    }
+
+    + fn min(o: Vec3) Vec3 {
+        return .{ x: minf(this.x, o.x), y: minf(this.y, o.y), z: minf(this.z, o.z) }
+    }
+
+    + fn max(o: Vec3) Vec3 {
+        return .{ x: maxf(this.x, o.x), y: maxf(this.y, o.y), z: maxf(this.z, o.z) }
+    }
+
+    + fn axis(idx: int) f32 {
+        if idx == 0 : return this.x
+        if idx == 1 : return this.y
+        return this.z
+    }
+}
+
++ struct Vec4 {
+    + x: f32 (0)
+    + y: f32 (0)
+    + z: f32 (0)
+    + w: f32 (0)
+
+    + static fn new(x: f32, y: f32, z: f32, w: f32) Vec4 { return .{ x: x, y: y, z: z, w: w } }
+    + static fn from_vec3(v: Vec3, w: f32) Vec4 { return .{ x: v.x, y: v.y, z: v.z, w: w } }
+    + fn xyz() Vec3 { return .{ x: this.x, y: this.y, z: this.z } }
+}
+
++ struct Quat {
+    + x: f32 (0)
+    + y: f32 (0)
+    + z: f32 (0)
+    + w: f32 (1)
+
+    + static fn identity() Quat { return .{ x: 0, y: 0, z: 0, w: 1 } }
+
+    + static fn from_axis_angle(axis: Vec3, rad: f32) Quat {
+        let a = axis.normalized()
+        let half = rad * 0.5
+        let s = sinf(half)
+        return .{ x: a.x * s, y: a.y * s, z: a.z * s, w: cosf(half) }
+    }
+
+    + fn normalized() Quat {
+        let len = sqrtf(this.x * this.x + this.y * this.y + this.z * this.z + this.w * this.w)
+        if len < 0.000001 : return Quat.identity()
+        let inv = 1.0 / len
+        return .{ x: this.x * inv, y: this.y * inv, z: this.z * inv, w: this.w * inv }
+    }
+
+    + fn mul(o: Quat) Quat {
+        return .{
+            x: this.w * o.x + this.x * o.w + this.y * o.z - this.z * o.y
+            y: this.w * o.y - this.x * o.z + this.y * o.w + this.z * o.x
+            z: this.w * o.z + this.x * o.y - this.y * o.x + this.z * o.w
+            w: this.w * o.w - this.x * o.x - this.y * o.y - this.z * o.z
+        }
+    }
+
+    + fn to_mat4() Mat4 {
+        let q = this.normalized()
+        let xx = q.x * q.x
+        let yy = q.y * q.y
+        let zz = q.z * q.z
+        let xy = q.x * q.y
+        let xz = q.x * q.z
+        let yz = q.y * q.z
+        let wx = q.w * q.x
+        let wy = q.w * q.y
+        let wz = q.w * q.z
+        let m = Mat4.identity()
+        m.m[0] = 1.0 - 2.0 * (yy + zz)
+        m.m[1] = 2.0 * (xy + wz)
+        m.m[2] = 2.0 * (xz - wy)
+        m.m[4] = 2.0 * (xy - wz)
+        m.m[5] = 1.0 - 2.0 * (xx + zz)
+        m.m[6] = 2.0 * (yz + wx)
+        m.m[8] = 2.0 * (xz + wy)
+        m.m[9] = 2.0 * (yz - wx)
+        m.m[10] = 1.0 - 2.0 * (xx + yy)
+        return m
+    }
+}
+
+// Column-major 4x4 matrix matching GLSL and SDL_GPU NDC ([0, 1] depth, +Y up in clip space).
++ struct Mat4 {
+    + m: [f32 x 16] ({ 0... })
+
+    + static fn identity() Mat4 {
+        let r = Mat4 {}
+        r.m[0] = 1.0
+        r.m[5] = 1.0
+        r.m[10] = 1.0
+        r.m[15] = 1.0
+        return r
+    }
+
+    + static fn translate(t: Vec3) Mat4 {
+        let r = Mat4.identity()
+        r.m[12] = t.x
+        r.m[13] = t.y
+        r.m[14] = t.z
+        return r
+    }
+
+    + static fn scale(s: Vec3) Mat4 {
+        let r = Mat4 {}
+        r.m[0] = s.x
+        r.m[5] = s.y
+        r.m[10] = s.z
+        r.m[15] = 1.0
+        return r
+    }
+
+    + static fn rotate_y(rad: f32) Mat4 {
+        let r = Mat4.identity()
+        let c = cosf(rad)
+        let s = sinf(rad)
+        r.m[0] = c
+        r.m[2] = -s
+        r.m[8] = s
+        r.m[10] = c
+        return r
+    }
+
+    + static fn rotate_x(rad: f32) Mat4 {
+        let r = Mat4.identity()
+        let c = cosf(rad)
+        let s = sinf(rad)
+        r.m[5] = c
+        r.m[6] = s
+        r.m[9] = -s
+        r.m[10] = c
+        return r
+    }
+
+    + static fn rotate_z(rad: f32) Mat4 {
+        let r = Mat4.identity()
+        let c = cosf(rad)
+        let s = sinf(rad)
+        r.m[0] = c
+        r.m[1] = s
+        r.m[4] = -s
+        r.m[5] = c
+        return r
+    }
+
+    + static fn trs(t: Vec3, q: Quat, s: Vec3) Mat4 {
+        let rot = q.to_mat4()
+        let r = Mat4 {}
+        r.m[0] = rot.m[0] * s.x
+        r.m[1] = rot.m[1] * s.x
+        r.m[2] = rot.m[2] * s.x
+        r.m[4] = rot.m[4] * s.y
+        r.m[5] = rot.m[5] * s.y
+        r.m[6] = rot.m[6] * s.y
+        r.m[8] = rot.m[8] * s.z
+        r.m[9] = rot.m[9] * s.z
+        r.m[10] = rot.m[10] * s.z
+        r.m[12] = t.x
+        r.m[13] = t.y
+        r.m[14] = t.z
+        r.m[15] = 1.0
+        return r
+    }
+
+    // Right-handed perspective projection with Z in [0, 1] (SDL_GPU convention).
+    + static fn perspective_rh(fov_y_rad: f32, aspect: f32, near: f32, far: f32) Mat4 {
+        let f = 1.0 / tanf(fov_y_rad * 0.5)
+        let r = Mat4 {}
+        r.m[0] = f / aspect
+        r.m[5] = f
+        r.m[10] = far / (near - far)
+        r.m[11] = -1.0
+        r.m[14] = (near * far) / (near - far)
+        return r
+    }
+
+    // Right-handed orthographic projection with Z in [0, 1] (for shadow maps).
+    + static fn ortho_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) Mat4 {
+        let r = Mat4.identity()
+        r.m[0] = 2.0 / (right - left)
+        r.m[5] = 2.0 / (top - bottom)
+        r.m[10] = 1.0 / (near - far)
+        r.m[12] = -(right + left) / (right - left)
+        r.m[13] = -(top + bottom) / (top - bottom)
+        r.m[14] = near / (near - far)
+        return r
+    }
+
+    + static fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) Mat4 {
+        let f = target.sub(eye).normalized()
+        let s = f.cross(up).normalized()
+        let u = s.cross(f)
+        let r = Mat4.identity()
+        r.m[0] = s.x
+        r.m[4] = s.y
+        r.m[8] = s.z
+        r.m[1] = u.x
+        r.m[5] = u.y
+        r.m[9] = u.z
+        r.m[2] = -f.x
+        r.m[6] = -f.y
+        r.m[10] = -f.z
+        r.m[12] = -s.dot(eye)
+        r.m[13] = -u.dot(eye)
+        r.m[14] = f.dot(eye)
+        return r
+    }
+
+    + fn mul(b: Mat4) Mat4 {
+        let r = Mat4 {}
+        let col: uint = 0
+        while col < 4 {
+            let row: uint = 0
+            while row < 4 {
+                r.m[col * 4 + row] =
+                    this.m[0 * 4 + row] * b.m[col * 4 + 0] +
+                    this.m[1 * 4 + row] * b.m[col * 4 + 1] +
+                    this.m[2 * 4 + row] * b.m[col * 4 + 2] +
+                    this.m[3 * 4 + row] * b.m[col * 4 + 3]
+                row++
+            }
+            col++
+        }
+        return r
+    }
+
+    + fn transform_point(p: Vec3) Vec3 {
+        let x = this.m[0] * p.x + this.m[4] * p.y + this.m[8] * p.z + this.m[12]
+        let y = this.m[1] * p.x + this.m[5] * p.y + this.m[9] * p.z + this.m[13]
+        let z = this.m[2] * p.x + this.m[6] * p.y + this.m[10] * p.z + this.m[14]
+        let w = this.m[3] * p.x + this.m[7] * p.y + this.m[11] * p.z + this.m[15]
+        if absf(w) > 0.000001 && absf(w - 1.0) > 0.000001 {
+            let inv = 1.0 / w
+            return .{ x: x * inv, y: y * inv, z: z * inv }
+        }
+        return .{ x: x, y: y, z: z }
+    }
+
+    + fn transform_dir(d: Vec3) Vec3 {
+        return .{
+            x: this.m[0] * d.x + this.m[4] * d.y + this.m[8] * d.z
+            y: this.m[1] * d.x + this.m[5] * d.y + this.m[9] * d.z
+            z: this.m[2] * d.x + this.m[6] * d.y + this.m[10] * d.z
+        }
+    }
+
+    + fn inverse() Mat4 {
+        let a = this.m
+        let inv: [f32 x 16] = { 0... }
+        inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10]
+        inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10]
+        inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9]
+        inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9]
+        inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10]
+        inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10]
+        inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9]
+        inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9]
+        inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6]
+        inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6]
+        inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5]
+        inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5]
+        inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6]
+        inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6]
+        inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5]
+        inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5]
+
+        let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12]
+        if absf(det) < 0.0000001 : return Mat4.identity()
+        let inv_det = 1.0 / det
+        let out = Mat4 {}
+        let i: uint = 0
+        while i < 16 {
+            out.m[i] = inv[i] * inv_det
+            i++
+        }
+        return out
+    }
+}
+
++ struct Aabb {
+    + lo: Vec3 (.{ x: 1000000.0, y: 1000000.0, z: 1000000.0 })
+    + hi: Vec3 (.{ x: -1000000.0, y: -1000000.0, z: -1000000.0 })
+
+    + static fn from_points(a: Vec3, b: Vec3) Aabb {
+        return .{ lo: a.min(b), hi: a.max(b) }
+    }
+
+    + fn expand_point(p: Vec3) Aabb {
+        return .{ lo: this.lo.min(p), hi: this.hi.max(p) }
+    }
+
+    + fn expand_aabb(o: Aabb) Aabb {
+        return .{ lo: this.lo.min(o.lo), hi: this.hi.max(o.hi) }
+    }
+
+    + fn overlaps(o: Aabb) bool {
+        return this.lo.x <= o.hi.x && this.hi.x >= o.lo.x &&
+               this.lo.y <= o.hi.y && this.hi.y >= o.lo.y &&
+               this.lo.z <= o.hi.z && this.hi.z >= o.lo.z
+    }
+
+    + fn ray_hit(origin: Vec3, inv_dir: Vec3, max_t: f32) bool {
+        let tx1 = (this.lo.x - origin.x) * inv_dir.x
+        let tx2 = (this.hi.x - origin.x) * inv_dir.x
+        let tmin = minf(tx1, tx2)
+        let tmax = maxf(tx1, tx2)
+
+        let ty1 = (this.lo.y - origin.y) * inv_dir.y
+        let ty2 = (this.hi.y - origin.y) * inv_dir.y
+        tmin = maxf(tmin, minf(ty1, ty2))
+        tmax = minf(tmax, maxf(ty1, ty2))
+
+        let tz1 = (this.lo.z - origin.z) * inv_dir.z
+        let tz2 = (this.hi.z - origin.z) * inv_dir.z
+        tmin = maxf(tmin, minf(tz1, tz2))
+        tmax = minf(tmax, maxf(tz1, tz2))
+
+        return tmax >= maxf(tmin, 0.0) && tmin <= max_t
+    }
+}
+
++ struct Tri {
+    + a: Vec3
+    + b: Vec3
+    + c: Vec3
+    + normal: Vec3
+    + center: Vec3
+    + bounds: Aabb
+
+    + static fn new(a: Vec3, b: Vec3, c: Vec3) Tri {
+        let ab = b.sub(a)
+        let ac = c.sub(a)
+        let n = ab.cross(ac).normalized()
+        let ctr = a.add(b).add(c).scale(1.0 / 3.0)
+        let box = Aabb.from_points(a, b).expand_point(c)
+        return .{ a: a, b: b, c: c, normal: n, center: ctr, bounds: box }
+    }
+}
+
++ struct RayHit {
+    + hit: bool (false)
+    + t: f32 (1000000.0)
+    + pos: Vec3 (.{})
+    + normal: Vec3 (.{})
+}
+
+// Moller-Trumbore ray-triangle intersection.
++ fn ray_tri_intersect(origin: Vec3, dir: Vec3, tri: Tri, max_t: f32) RayHit {
+    let e1 = tri.b.sub(tri.a)
+    let e2 = tri.c.sub(tri.a)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if absf(det) < 0.000001 : return .{}
+    let f = 1.0 / det
+    let s = origin.sub(tri.a)
+    let u = f * s.dot(h)
+    if u < 0.0 || u > 1.0 : return .{}
+    let q = s.cross(e1)
+    let v = f * dir.dot(q)
+    if v < 0.0 || u + v > 1.0 : return .{}
+    let t = f * e2.dot(q)
+    if t > 0.0001 && t < max_t {
+        let n = det < 0.0 ? tri.normal.neg() : tri.normal
+        return .{ hit: true, t: t, pos: origin.add(dir.scale(t)), normal: n }
+    }
+    return .{}
+}
+
+// Closest point on triangle ABC to point P (Ericson, Real-Time Collision Detection).
++ fn closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 : return a
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 : return b
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return a.add(ab.scale(v))
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 : return c
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return a.add(ac.scale(w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add(c.sub(b).scale(w))
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    return a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+struct BvhNode {
+    bounds: Aabb
+    left: i32 (-1)
+    right: i32 (-1)
+    first_tri: u32 (0)
+    tri_count: u32 (0)
+}
+
++ class Bvh {
+    + tris: Array[Tri] (.{})
+    nodes: Array[BvhNode] (.{})
+    tri_indices: Array[u32] (.{})
+
+    + static fn build(tris: Array[Tri]) Bvh {
+        let bvh = Bvh { tris: tris }
+        let n = tris.length
+        if n == 0 : return bvh
+        let i: uint = 0
+        while i < n {
+            bvh.tri_indices.append(i.to(u32))
+            i++
+        }
+        bvh.build_node(0, n.to(u32))
+        return bvh
+    }
+
+    fn build_node(start: u32, count: u32) i32 {
+        let box = Aabb {}
+        let i: u32 = 0
+        while i < count {
+            let ti = this.tri_indices.get((start + i).to(uint)) ! 0
+            let tri = this.tris.get(ti.to(uint)) ! { i++; continue }
+            box = box.expand_aabb(tri.bounds)
+            i++
+        }
+
+        let idx = this.nodes.length.to(i32)
+        this.nodes.append(BvhNode { bounds: box, first_tri: start, tri_count: count })
+
+        if count <= 6 : return idx
+
+        let ext = box.hi.sub(box.lo)
+        let axis = 0
+        if ext.y > ext.x && ext.y >= ext.z : axis = 1
+        else if ext.z > ext.x && ext.z > ext.y : axis = 2
+
+        let mid_val = (box.lo.axis(axis) + box.hi.axis(axis)) * 0.5
+        let lo = start
+        let hi = start + count
+        while lo < hi {
+            let ti = this.tri_indices.get(lo.to(uint)) ! 0
+            let tri = this.tris.get(ti.to(uint)) ! break
+            if tri.center.axis(axis) < mid_val {
+                lo++
+            } else {
+                hi--
+                let tmp = this.tri_indices.get(lo.to(uint)) ! 0
+                let other = this.tri_indices.get(hi.to(uint)) ! 0
+                this.tri_indices[lo.to(uint)] = other
+                this.tri_indices[hi.to(uint)] = tmp
+            }
+        }
+
+        let left_count = lo - start
+        if left_count == 0 || left_count == count {
+            left_count = count / 2
+        }
+
+        let left_idx = this.build_node(start, left_count)
+        let right_idx = this.build_node(start + left_count, count - left_count)
+        let node = this.nodes.get(idx.to(uint)) ! return idx
+        node.left = left_idx
+        node.right = right_idx
+        node.tri_count = 0
+        this.nodes[idx.to(uint)] = node
+        return idx
+    }
+
+    + fn raycast(origin: Vec3, dir: Vec3, max_t: f32 (1000.0)) RayHit {
+        let best = RayHit { t: max_t }
+        if this.nodes.length == 0 : return best
+        let inv_dir = Vec3.new(
+            absf(dir.x) > 0.000001 ? 1.0 / dir.x : 1000000.0,
+            absf(dir.y) > 0.000001 ? 1.0 / dir.y : 1000000.0,
+            absf(dir.z) > 0.000001 ? 1.0 / dir.z : 1000000.0
+        )
+        let stack: [i32 x 64] = { 0... }
+        let sp: uint = 0
+        stack[0] = 0
+        sp = 1
+        while sp > 0 {
+            sp--
+            let ni = stack[sp]
+            let node = this.nodes.get(ni.to(uint)) ! continue
+            if !node.bounds.ray_hit(origin, inv_dir, best.t) : continue
+            if node.tri_count > 0 {
+                let i: u32 = 0
+                while i < node.tri_count {
+                    let ti = this.tri_indices.get((node.first_tri + i).to(uint)) ! 0
+                    let tri = this.tris.get(ti.to(uint)) ! { i++; continue }
+                    let hit = ray_tri_intersect(origin, dir, tri, best.t)
+                    if hit.hit : best = hit
+                    i++
+                }
+            } else {
+                if node.left >= 0 && sp < 64 { stack[sp] = node.left; sp++ }
+                if node.right >= 0 && sp < 64 { stack[sp] = node.right; sp++ }
+            }
+        }
+        return best
+    }
+
+    // Gathers all triangle indices whose AABB overlaps `query`.
+    + fn query_aabb(query: Aabb, out: Array[u32]) {
+        out.clear()
+        if this.nodes.length == 0 : return
+        let stack: [i32 x 64] = { 0... }
+        let sp: uint = 0
+        stack[0] = 0
+        sp = 1
+        while sp > 0 {
+            sp--
+            let ni = stack[sp]
+            let node = this.nodes.get(ni.to(uint)) ! continue
+            if !node.bounds.overlaps(query) : continue
+            if node.tri_count > 0 {
+                let i: u32 = 0
+                while i < node.tri_count {
+                    let ti = this.tri_indices.get((node.first_tri + i).to(uint)) ! 0
+                    out.append(ti)
+                    i++
+                }
+            } else {
+                if node.left >= 0 && sp < 64 { stack[sp] = node.left; sp++ }
+                if node.right >= 0 && sp < 64 { stack[sp] = node.right; sp++ }
+            }
+        }
+    }
+}

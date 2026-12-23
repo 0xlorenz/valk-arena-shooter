@@ -1,0 +1,84 @@
+// Headless screenshots for comparing the game with the concept art:
+//   SDL_VIDEODRIVER=offscreen ./valk-3d-game --shot out.tga --pose x,y,z,yaw,pitch --weapon 1 --fire s40,p12 --frames 90
+// --bot x,y,z,yaw,pitch,speed,weapon freezes the bot there (running in place with a speed); --kill n breaks it apart n frames before the capture.
+// --fire lists shots as p(rimary) or s(econdary) plus how many frames before the capture they happen.
+
+use math
+use game
+use audio
+
+class Shot {
+    path: String
+    pose: ?Array[f32] (null)
+    bot: ?Array[f32] (null)
+    kill: int (-1)
+    weapon: int (-1)
+    fire: Array[(bool, int)] (.{})
+    frames: int (90)
+    frame: int (0)
+
+    static fn from_args(args: Array[String]) ?Shot {
+        let path = arg_value(args, "--shot") ?? return null
+        let s = Shot { path: path }
+        let pose = arg_value(args, "--pose")
+        if isset(pose) {
+            let v = Array[f32]{}
+            each pose.split(",") as p : v.append((p.trim().to_float() ! 0.0).to(f32))
+            if v.length == 5 : s.pose = v
+        }
+        let bot = arg_value(args, "--bot")
+        if isset(bot) {
+            let v = Array[f32]{}
+            each bot.split(",") as p : v.append((p.trim().to_float() ! 0.0).to(f32))
+            if v.length == 7 : s.bot = v
+        }
+        s.kill = (arg_value(args, "--kill") ?? "-1").to_int() ! -1
+        s.weapon = (arg_value(args, "--weapon") ?? "-1").to_int() ! -1
+        s.frames = (arg_value(args, "--frames") ?? "90").to_int() ! 90
+        each (arg_value(args, "--fire") ?? "").split(",") as f {
+            if f.length > 1 : s.fire.append((f.starts_with("p"), f.range(1, f.length - 1).to_int() ! 0))
+        }
+        return s
+    }
+
+    /// Replaces the player's input for this frame; true once the capture frame is reached.
+    fn drive(sim: game.Game, input: local mut &game.InputState, sfx: audio.SoundEngine) bool {
+        let pose = this.pose
+        if isset(pose) {
+            sim.you.pos = math.Vec3.new(pose[0], pose[1], pose[2])
+            sim.you.vel = math.Vec3.zero()
+            sim.you.yaw = pose[3]
+            sim.you.pitch = pose[4]
+        }
+        let bot = this.bot
+        if isset(bot) && sim.bot.alive() {
+            let b = sim.bot
+            sim.bot_on = false
+            b.grace_t = 0.0
+            b.pos = math.Vec3.new(bot[0], bot[1], bot[2])
+            b.yaw = bot[3]
+            b.pitch = bot[4]
+            b.vel = math.Vec3.new(-math.sinf(b.yaw), 0, -math.cosf(b.yaw)).scale(bot[5])
+            b.weapon = bot[6].to(int)
+        }
+        if this.kill >= 0 && this.frame == this.frames - this.kill : sim.damage(sim.bot, 500.0, sim.you, sfx)
+        if this.frame == 0 && this.weapon >= 0 : sim.you.weapon = this.weapon
+        each this.fire as primary, before {
+            if this.frames - before == this.frame {
+                if primary : input.fire_primary = true
+                else : input.fire_secondary = true
+            }
+        }
+        this.frame++
+        return this.frame > this.frames
+    }
+}
+
+fn arg_value(args: Array[String], name: String) ?String {
+    let i: uint = 0
+    while i + 1 < args.length {
+        if args[i] == name : return args[i + 1]
+        i++
+    }
+    return null
+}

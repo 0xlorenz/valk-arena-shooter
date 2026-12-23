@@ -1,0 +1,348 @@
+// Procedural high-res PBR texture synthesizer + file loader (Albedo, Normal, AO/Roughness/Metallic, Emissive).
+
+use valk.fs
+use math
+use gltf
+
++ class PbrTextureSet {
+    + albedo: gltf.TextureImage
+    + normal: gltf.TextureImage
+    + mr: gltf.TextureImage       // R = AO, G = Roughness, B = Metallic
+    + emissive: gltf.TextureImage
+}
+
+fn hash2i(x: i32, y: i32, seed: i32) f32 {
+    let n = x * 374761393 + y * 668265263 + seed * 1442695041
+    let m = (n ^ (n >> 13)) * 1274126177
+    let k = (m ^ (m >> 16)) & 0x7FFFFFFF
+    return k.to(f32) / 2147483647.0
+}
+
+fn tile_noise(x: f32, y: f32, period: i32, seed: i32) f32 {
+    let xi = x.to(i32)
+    let yi = y.to(i32)
+    let fx = x - xi.to(f32)
+    let fy = y - yi.to(f32)
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let x0 = ((xi % period) + period) % period
+    let y0 = ((yi % period) + period) % period
+    let x1 = (x0 + 1) % period
+    let y1 = (y0 + 1) % period
+    let a = hash2i(x0, y0, seed)
+    let b = hash2i(x1, y0, seed)
+    let c = hash2i(x0, y1, seed)
+    let d = hash2i(x1, y1, seed)
+    return math.lerpf(math.lerpf(a, b, ux), math.lerpf(c, d, ux), uy)
+}
+
+fn tile_fbm(u: f32, v: f32, base_freq: i32, seed: i32) f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let freq = base_freq
+    let o: i32 = 0
+    while o < 4 {
+        sum += amp * tile_noise(u * freq.to(f32), v * freq.to(f32), freq, seed + o * 31)
+        freq *= 2
+        amp *= 0.5
+        o++
+    }
+    return sum
+}
+
+fn to_u8(v: f32) u8 {
+    return (math.clampf(v, 0.0, 1.0) * 255.0).to(u8)
+}
+
+// Computes tangent-space normal map from a tileable scalar heightfield via Sobel filter.
+fn bake_normal_from_height(heights: local &[f32], size: u32, strength: f32) gltf.TextureImage {
+    let sz = size.to(uint)
+    let out = [u8]{ 255 x (sz * sz * 4) }
+    let y: uint = 0
+    while y < sz {
+        let ym = (y + sz - 1) % sz
+        let yp = (y + 1) % sz
+        let x: uint = 0
+        while x < sz {
+            let xm = (x + sz - 1) % sz
+            let xp = (x + 1) % sz
+            let tl = heights[ym * sz + xm]
+            let t  = heights[ym * sz + x]
+            let tr = heights[ym * sz + xp]
+            let l  = heights[y  * sz + xm]
+            let r  = heights[y  * sz + xp]
+            let bl = heights[yp * sz + xm]
+            let b  = heights[yp * sz + x]
+            let br = heights[yp * sz + xp]
+            let dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl)
+            let dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr)
+            let n = math.Vec3.new(-dx * strength, -dy * strength, 1.0).normalized()
+            let idx = (y * sz + x) * 4
+            out[idx + 0] = to_u8(n.x * 0.5 + 0.5)
+            out[idx + 1] = to_u8(n.y * 0.5 + 0.5)
+            out[idx + 2] = to_u8(n.z * 0.5 + 0.5)
+            out[idx + 3] = 255
+            x++
+        }
+        y++
+    }
+    return gltf.TextureImage { width: size, height: size, rgba: out }
+}
+
++ fn solid_texture(r: u8, g: u8, b: u8, a: u8) gltf.TextureImage {
+    let px = [u8]{ r, g, b, a }
+    return gltf.TextureImage { width: 1, height: 1, rgba: px }
+}
+
+// Loads a PBR texture set from `dir/{albedo,normal,mr,emissive}.png` if present.
++ fn try_load_texture_set(dir: String) ?PbrTextureSet {
+    let alb_path = dir + "/albedo.png"
+    if !fs.exists(alb_path) : return null
+    let alb = gltf.load_texture_file(alb_path) ! return null
+    let nrm = gltf.load_texture_file(dir + "/normal.png") ! solid_texture(128, 128, 255, 255)
+    let mr = gltf.load_texture_file(dir + "/mr.png") ! solid_texture(255, 160, 0, 255)
+    let em = gltf.load_texture_file(dir + "/emissive.png") ! solid_texture(0, 0, 0, 255)
+    return PbrTextureSet { albedo: alb, normal: nrm, mr: mr, emissive: em }
+}
+
+// 1. Sci-fi brushed gunmetal arena floor panels with beveled seams, bolts, and glossy wet puddles.
++ fn make_metal_floor_set(size: u32 (512)) PbrTextureSet {
+    let sz = size.to(uint)
+    let alb = [u8]{ 255 x (sz * sz * 4) }
+    let mr  = [u8]{ 255 x (sz * sz * 4) }
+    let em  = [u8]{ 0 x (sz * sz * 4) }
+    let hgt = [f32]{ 0.0 x (sz * sz) }
+
+    let y: uint = 0
+    while y < sz {
+        let v = y.to(f32) / size.to(f32)
+        let x: uint = 0
+        while x < sz {
+            let u = x.to(f32) / size.to(f32)
+            let idx = y * sz + x
+            let p4 = idx * 4
+
+            // 2x2 interlocking sci-fi plates with diagonal corner chamfers
+            let gx = (u * 2.0) - (u * 2.0).to(i32).to(f32)
+            let gy = (v * 2.0) - (v * 2.0).to(i32).to(f32)
+            let edge_x = math.minf(gx, 1.0 - gx)
+            let edge_y = math.minf(gy, 1.0 - gy)
+            let edge = math.minf(edge_x, edge_y)
+            let seam: f32 = edge < 0.025 ? (edge / 0.025) : 1.0
+
+            // Inner tread ribs
+            let tread: f32 = 0.0
+            if edge > 0.09 && edge < 0.42 {
+                let diag = (gx + gy) * 18.0
+                let frac = diag - diag.to(i32).to(f32)
+                if frac > 0.45 && frac < 0.72 : tread = 0.14
+            }
+
+            // Corner hex bolts
+            let bx = math.absf(gx - 0.065)
+            let bx2 = math.absf(gx - 0.935)
+            let by = math.absf(gy - 0.065)
+            let by2 = math.absf(gy - 0.935)
+            let bd = math.sqrtf(math.minf(bx, bx2) * math.minf(bx, bx2) + math.minf(by, by2) * math.minf(by, by2))
+            let bolt: f32 = bd < 0.018 ? 0.28 : 0.0
+
+            // Brushed steel micro-grain + puddle variation
+            let brush = tile_fbm(u * 4.0, v * 0.5, 16, 11)
+            let wear = tile_fbm(u, v, 8, 29)
+            let puddle = tile_fbm(u, v, 4, 71)
+            let is_wet = puddle > 0.57
+
+            let h = 0.45 * seam + tread + bolt + brush * 0.08 + wear * 0.04
+            hgt[idx] = h
+
+            let edge_wear: f32 = (edge >= 0.025 && edge < 0.055) ? 0.12 : 0.0
+            let base = (0.14 + brush * 0.07 + wear * 0.05 + edge_wear) * (0.45 + 0.55 * seam)
+            let wet_dark: f32 = is_wet ? 0.72 : 1.0
+            alb[p4 + 0] = to_u8(base * 0.88 * wet_dark)
+            alb[p4 + 1] = to_u8(base * 0.96 * wet_dark)
+            alb[p4 + 2] = to_u8(base * 1.12 * wet_dark)
+            alb[p4 + 3] = 255
+
+            let ao = math.clampf(0.42 + 0.58 * seam - (tread > 0.0 ? 0.06 : 0.0), 0.25, 1.0)
+            let rough = is_wet ? 0.09 : math.clampf(0.28 + wear * 0.28 - edge_wear * 1.2, 0.12, 0.72)
+            let metal = math.clampf(0.84 - (1.0 - seam) * 0.45, 0.2, 0.96)
+            mr[p4 + 0] = to_u8(ao)
+            mr[p4 + 1] = to_u8(rough)
+            mr[p4 + 2] = to_u8(metal)
+            mr[p4 + 3] = 255
+
+            // Subtle cyan recessed micro-strip along plate intersections
+            if edge < 0.009 && (gx > 0.35 && gx < 0.65 || gy > 0.35 && gy < 0.65) {
+                em[p4 + 0] = 25
+                em[p4 + 1] = 200
+                em[p4 + 2] = 255
+            }
+            em[p4 + 3] = 255
+            x++
+        }
+        y++
+    }
+    let nrm = bake_normal_from_height(hgt, size, 3.6)
+    return PbrTextureSet {
+        albedo: gltf.TextureImage { width: size, height: size, rgba: alb }
+        normal: nrm
+        mr: gltf.TextureImage { width: size, height: size, rgba: mr }
+        emissive: gltf.TextureImage { width: size, height: size, rgba: em }
+    }
+}
+
+// 2. UT3 gothic-sci-fi dark basalt & ribbed architectural stone wall blocks.
++ fn make_gothic_stone_set(size: u32 (512)) PbrTextureSet {
+    let sz = size.to(uint)
+    let alb = [u8]{ 255 x (sz * sz * 4) }
+    let mr  = [u8]{ 255 x (sz * sz * 4) }
+    let em  = [u8]{ 0 x (sz * sz * 4) }
+    let hgt = [f32]{ 0.0 x (sz * sz) }
+
+    let y: uint = 0
+    while y < sz {
+        let v = y.to(f32) / size.to(f32)
+        let row = (v * 4.0).to(i32)
+        let row_off: f32 = (row % 2 == 1) ? 0.5 : 0.0
+        let x: uint = 0
+        while x < sz {
+            let u = x.to(f32) / size.to(f32)
+            let idx = y * sz + x
+            let p4 = idx * 4
+
+            let bu = (u * 2.0 + row_off) - (u * 2.0 + row_off).to(i32).to(f32)
+            let bv = (v * 4.0) - (v * 4.0).to(i32).to(f32)
+            let mortar = math.minf(math.minf(bu, 1.0 - bu), math.minf(bv, 1.0 - bv) * 0.7)
+            let block_h: f32 = mortar < 0.035 ? (mortar / 0.035) : 1.0
+
+            // Architectural recessed gothic relief border inside each stone block
+            let inset: f32 = (mortar > 0.09 && mortar < 0.13) ? -0.14 : 0.0
+            let stone_n = tile_fbm(u, v, 8, 103)
+            let fine_n = tile_fbm(u, v, 32, 151)
+            let h = 0.55 * block_h + inset + stone_n * 0.24 + fine_n * 0.09
+            hgt[idx] = h
+
+            let tone = (0.13 + stone_n * 0.11 + fine_n * 0.04) * (0.4 + 0.6 * block_h)
+            alb[p4 + 0] = to_u8(tone * 0.94)
+            alb[p4 + 1] = to_u8(tone * 0.97)
+            alb[p4 + 2] = to_u8(tone * 1.08)
+            alb[p4 + 3] = 255
+
+            let ao = math.clampf(0.35 + 0.65 * block_h + (inset < 0.0 ? -0.18 : 0.0), 0.2, 1.0)
+            let rough = math.clampf(0.58 + stone_n * 0.30 - (1.0 - block_h) * 0.15, 0.35, 0.95)
+            mr[p4 + 0] = to_u8(ao)
+            mr[p4 + 1] = to_u8(rough)
+            mr[p4 + 2] = to_u8(0.08)
+            mr[p4 + 3] = 255
+            em[p4 + 3] = 255
+            x++
+        }
+        y++
+    }
+    let nrm = bake_normal_from_height(hgt, size, 4.4)
+    return PbrTextureSet {
+        albedo: gltf.TextureImage { width: size, height: size, rgba: alb }
+        normal: nrm
+        mr: gltf.TextureImage { width: size, height: size, rgba: mr }
+        emissive: gltf.TextureImage { width: size, height: size, rgba: em }
+    }
+}
+
+// 3. Machined brushed titanium / weapon armor with diagonal carbon ribs & specular scratches.
++ fn make_titanium_trim_set(size: u32 (512)) PbrTextureSet {
+    let sz = size.to(uint)
+    let alb = [u8]{ 255 x (sz * sz * 4) }
+    let mr  = [u8]{ 255 x (sz * sz * 4) }
+    let em  = [u8]{ 0 x (sz * sz * 4) }
+    let hgt = [f32]{ 0.0 x (sz * sz) }
+
+    let y: uint = 0
+    while y < sz {
+        let v = y.to(f32) / size.to(f32)
+        let x: uint = 0
+        while x < sz {
+            let u = x.to(f32) / size.to(f32)
+            let idx = y * sz + x
+            let p4 = idx * 4
+
+            let band = math.sinf(v * math.TAU.to(f32) * 8.0) * 0.5 + 0.5
+            let groove: f32 = band < 0.18 ? 0.25 : 1.0
+            let brush = tile_fbm(u * 6.0, v * 0.5, 16, 211)
+            let smudge = tile_fbm(u, v, 8, 257)
+            let h = 0.5 * groove + brush * 0.10
+            hgt[idx] = h
+
+            let base = (0.28 + brush * 0.10 + smudge * 0.06) * (0.55 + 0.45 * groove)
+            alb[p4 + 0] = to_u8(base * 0.92)
+            alb[p4 + 1] = to_u8(base * 0.96)
+            alb[p4 + 2] = to_u8(base * 1.04)
+            alb[p4 + 3] = 255
+
+            mr[p4 + 0] = to_u8(0.45 + 0.55 * groove)
+            mr[p4 + 1] = to_u8(math.clampf(0.22 + smudge * 0.22, 0.12, 0.52))
+            mr[p4 + 2] = to_u8(0.92)
+            mr[p4 + 3] = 255
+            em[p4 + 3] = 255
+            x++
+        }
+        y++
+    }
+    let nrm = bake_normal_from_height(hgt, size, 3.2)
+    return PbrTextureSet {
+        albedo: gltf.TextureImage { width: size, height: size, rgba: alb }
+        normal: nrm
+        mr: gltf.TextureImage { width: size, height: size, rgba: mr }
+        emissive: gltf.TextureImage { width: size, height: size, rgba: em }
+    }
+}
+
+// 4. Sci-fi energy conduit / emissive panel (reusable for cyan, amber, violet, crimson glow).
++ fn make_emissive_panel_set(r: u8, g: u8, b: u8, size: u32 (256)) PbrTextureSet {
+    let sz = size.to(uint)
+    let alb = [u8]{ 255 x (sz * sz * 4) }
+    let mr  = [u8]{ 255 x (sz * sz * 4) }
+    let em  = [u8]{ 255 x (sz * sz * 4) }
+    let hgt = [f32]{ 0.0 x (sz * sz) }
+
+    let y: uint = 0
+    while y < sz {
+        let v = y.to(f32) / size.to(f32)
+        let x: uint = 0
+        while x < sz {
+            let u = x.to(f32) / size.to(f32)
+            let idx = y * sz + x
+            let p4 = idx * 4
+
+            let cell_u = (u * 8.0) - (u * 8.0).to(i32).to(f32)
+            let cell_v = (v * 4.0) - (v * 4.0).to(i32).to(f32)
+            let border = math.minf(math.minf(cell_u, 1.0 - cell_u), math.minf(cell_v, 1.0 - cell_v))
+            let core: f32 = border > 0.14 ? 1.0 : 0.15
+            let pulse: f32 = 0.85 + 0.15 * math.sinf((u + v) * math.TAU.to(f32) * 2.0)
+            hgt[idx] = border > 0.14 ? 0.7 : 0.2
+
+            alb[p4 + 0] = to_u8(r.to(f32) / 255.0 * core * 0.6)
+            alb[p4 + 1] = to_u8(g.to(f32) / 255.0 * core * 0.6)
+            alb[p4 + 2] = to_u8(b.to(f32) / 255.0 * core * 0.6)
+            alb[p4 + 3] = 255
+
+            mr[p4 + 0] = 255
+            mr[p4 + 1] = to_u8(0.16)
+            mr[p4 + 2] = to_u8(0.35)
+            mr[p4 + 3] = 255
+
+            em[p4 + 0] = to_u8(r.to(f32) / 255.0 * core * pulse)
+            em[p4 + 1] = to_u8(g.to(f32) / 255.0 * core * pulse)
+            em[p4 + 2] = to_u8(b.to(f32) / 255.0 * core * pulse)
+            em[p4 + 3] = 255
+            x++
+        }
+        y++
+    }
+    let nrm = bake_normal_from_height(hgt, size, 2.5)
+    return PbrTextureSet {
+        albedo: gltf.TextureImage { width: size, height: size, rgba: alb }
+        normal: nrm
+        mr: gltf.TextureImage { width: size, height: size, rgba: mr }
+        emissive: gltf.TextureImage { width: size, height: size, rgba: em }
+    }
+}

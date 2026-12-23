@@ -1,0 +1,40 @@
+# Recordings used by gen/sfx.py. All CC0 1.0 (public domain dedication), checked on each sound's page.
+# id | author | title | preview url          page: https://freesound.org/s/<id>/
+118934 | Capashen | whoosh+boom.wav | https://cdn.freesound.org/previews/118/118934_643327-hq.ogg
+131302 | reg7783 | release_air_pffft.wav | https://cdn.freesound.org/previews/131/131302_2394357-hq.ogg
+132929 | deleted_user_1887925 | Explosion and Rubble/Debris | https://cdn.freesound.org/previews/132/132929_1887925-hq.ogg
+148827 | cedarstudios | .22 ricochet.mp3 | https://cdn.freesound.org/previews/148/148827_2676248-hq.ogg
+148840 | cedarstudios | ricochet.mp3 | https://cdn.freesound.org/previews/148/148840_2676248-hq.ogg
+162402 | qubodup | M203 Grenade Launcher 1 | https://cdn.freesound.org/previews/162/162402_71257-hq.ogg
+179341 | lolamadeus | Gravel Impacts and Falls.wav | https://cdn.freesound.org/previews/179/179341_544580-hq.ogg
+187542 | qubodup | M-327 Mortar Shots.flac | https://cdn.freesound.org/previews/187/187542_71257-hq.ogg
+187767 | qubodup | Cannon Shot | https://cdn.freesound.org/previews/187/187767_71257-hq.ogg
+210878 | Sclolex | highvoltagearc.wav | https://cdn.freesound.org/previews/210/210878_985466-hq.ogg
+239135 | qubodup | Tank Shots | https://cdn.freesound.org/previews/239/239135_71257-hq.ogg
+244983 | ani_music | ANI Big Pipe Hit | https://cdn.freesound.org/previews/244/244983_3008343-hq.ogg
+249298 | klangfabrik | rpg launcher  three shots.wav | https://cdn.freesound.org/previews/249/249298_181941-hq.ogg
+251759 | misosound | BOOMING PUNCHY EXPLOSION - close, big SCHOEPS MK41.wav | https://cdn.freesound.org/previews/251/251759_960618-hq.ogg
+264031 | Logicogonist | low mid afar explosion 1.wav | https://cdn.freesound.org/previews/264/264031_3797507-hq.ogg
+328223 | ivolipa | High_Voltage_Substation.wav | https://cdn.freesound.org/previews/328/328223_3474310-hq.ogg
+370344 | Zott820 | Pump Action Shotgun Cycle | https://cdn.freesound.org/previews/370/370344_2558531-hq.ogg
+396470 | kev_durr | Electric Sparks.wav | https://cdn.freesound.org/previews/396/396470_5415774-hq.ogg
+398274 | FlashTrauma | Electricity | https://cdn.freesound.org/previews/398/398274_2351866-hq.ogg
+437243 | Simon Spiers | Very close lightning strike. | https://cdn.freesound.org/previews/437/437243_213249-hq.ogg
+494827 | NickTimesAudio | Seamless Rocket Booster Roar & Crackle | https://cdn.freesound.org/previews/494/494827_6142932-hq.ogg
+505238 | Daleonfire | Whizzby | https://cdn.freesound.org/previews/505/505238_150886-hq.ogg
+521590 | Fission9 | Hiking Boot Footsteps on Stone | https://cdn.freesound.org/previews/521/521590_9395330-hq.ogg
+523978 | Khrinx | Deep whosh - Short | https://cdn.freesound.org/previews/523/523978_1187042-hq.ogg
+558477 | Nox_Sound | Footsteps_Mountain_Boots_Rock_Jump_Sequence_Mono.wav | https://cdn.freesound.org/previews/558/558477_9250976-hq.ogg
+558827 | Kinoton | Deep Whoosh #5 | https://cdn.freesound.org/previews/558/558827_2247456-hq.ogg
+563010 | florianreichelt | Explosion.mp3 | https://cdn.freesound.org/previews/563/563010_6253486-hq.ogg
+609587 | unfa | Grenade Explosion SFX | https://cdn.freesound.org/previews/609/609587_1038806-hq.ogg
+637513 | kyles | empty warehouse large space with distant traffic and machines resonate deep and ambient hum +pigeon.flac | https://cdn.freesound.org/previews/637/637513_612689-hq.ogg
+640204 | 7of9Designs | Heavy Metal Thud on Ground | https://cdn.freesound.org/previews/640/640204_12131847-hq.ogg
+703247 | xkeril | Big falling debris (crash) | https://cdn.freesound.org/previews/703/703247_13504080-hq.ogg
+707667 | lukabea | Armor Chinks.WAV | https://cdn.freesound.org/previews/707/707667_2407572-hq.ogg
+784753 | BaggoNotes | Rifle_Equip1 | https://cdn.freesound.org/previews/784/784753_15107322-hq.ogg
+807664 | Snoops_Audio1 | 08 - Weaponry - Ultra-Heavy Cannon A | https://cdn.freesound.org/previews/807/807664_17304967-hq.ogg
+844244 | ATP2-kh | Electric Failure – High Voltage Power Down #2 ATP2 (CC0) | https://cdn.freesound.org/previews/844/844244_18042200-hq.ogg
+883872 | Qvantor | Industrial Hall Drone | https://cdn.freesound.org/previews/883/883872_19512113-hq.ogg
+160880 | deleted_user_2220466 | BFG Laser | https://cdn.freesound.org/previews/160/160880_2220466-hq.ogg
+# The Free Firearm Sound Library (CC0), https://opengameart.org/content/the-free-firearm-sound-library : Mossberg/N_26P.wav, Nova/O_17P.wav

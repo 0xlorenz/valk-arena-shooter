@@ -1,0 +1,967 @@
+// SDL_GPU renderer: baked + dynamic lighting, 4x MSAA HDR, energy fields, particles, bloom, UT3-style grade, HUD.
+
+use valk.fs
+use sdl
+use math
+use gltf
+
++ value MAX_LIGHTS (64)
++ value SHADOW_SIZE (2048)
++ value BLOOM_MIPS (6)
++ value MAX_PARTICLES (4096)
++ value MAX_HUD_VERTS (8192)
+
+// Draw passes
++ value PASS_OPAQUE (0)
++ value PASS_EMISSIVE (1)
++ value PASS_FIELD (2)
++ value PASS_VIEWMODEL (3)
+
+// Where a material's baked light comes from (MaterialUBO.pbr.w in pbr.frag)
++ value LIT_LIGHTMAP (0.0)
++ value LIT_VERTEX (1.0)
++ value LIT_PROBES (2.0)
++ value LIT_VIEWMODEL (3.0)
+
+// GPU uniform structs (std140 layout matching GLSL shaders byte-for-byte).
+struct ShadowUbo {
+    light_vp: math.Mat4
+    model: math.Mat4
+}
+
+struct FrameUbo {
+    light_vp: math.Mat4
+    cam_pos_time: math.Vec4
+    sun_dir: math.Vec4
+    sun_color: math.Vec4
+    counts: math.Vec4
+    cam_right: math.Vec4
+    cam_up: math.Vec4
+}
+
+struct LightsUbo {
+    pos_radius: [math.Vec4 x 64] ({ .{}... })
+    color_haze: [math.Vec4 x 64] ({ .{}... })
+    dir_cos: [math.Vec4 x 64] ({ .{}... })
+}
+
+struct MaterialUbo {
+    base: math.Vec4
+    pbr: math.Vec4
+    weather: math.Vec4
+}
+
+struct ParticleVertUbo {
+    view_proj: math.Mat4
+    cam_right: math.Vec4
+    cam_up: math.Vec4
+    cam_pos_time: math.Vec4
+}
+
+struct TonemapUbo {
+    params: math.Vec4
+    flash_time: math.Vec4
+    shadows: math.Vec4
+    highs: math.Vec4
+}
+
++ struct ParticleInstance {
+    + pos_size: math.Vec4 (.{})
+    + color_glow: math.Vec4 (.{})
+    + vel_type: math.Vec4 (.{})
+}
+
++ struct HudVertex {
+    + x: f32 (0)
+    + y: f32 (0)
+    + u: f32 (0)
+    + v: f32 (0)
+    + r: f32 (1)
+    + g: f32 (1)
+    + b: f32 (1)
+    + a: f32 (1)
+}
+
++ struct PointLight {
+    + pos: math.Vec3 (.{})
+    + radius: f32 (10.0)
+    + color: math.Vec3 (.{ x: 1, y: 1, z: 1 })
+    + intensity: f32 (5.0)
+    + haze: f32 (1.0)
+    + dir: math.Vec3 (.{})        // spot direction
+    + cos_outer: f32 (-2.0)       // -2 = point light
+}
+
++ class GpuMaterial {
+    + albedo: sdl.GpuTexture
+    + normal: sdl.GpuTexture
+    + orm: sdl.GpuTexture
+    + emissive: sdl.GpuTexture
+    + base_color: math.Vec4 (.{ x: 1, y: 1, z: 1, w: 0 })   // w = hit flash
+    + metallic: f32 (1.0)
+    + roughness: f32 (1.0)
+    + emissive_strength: f32 (0.0)
+    + lit: f32 (LIT_PROBES)
+    + grime: f32 (0.0)
+    + streaks: f32 (0.0)
+    + wetness: f32 (0.0)
+    + wear: f32 (0.0)
+}
+
++ struct DrawItem {
+    + mesh: GpuMesh
+    + mat: GpuMaterial
+    + model: math.Mat4
+    + pass: int (PASS_OPAQUE)
+    + cast_shadow: bool (true)
+    + tint: math.Vec3 (.{ x: 1, y: 1, z: 1 })
+    + flash: f32 (0.0)
+}
+
++ class FrameScene {
+    + view: math.Mat4 (math.Mat4.identity())
+    + proj: math.Mat4 (math.Mat4.identity())
+    + weapon_proj: math.Mat4 (math.Mat4.identity())
+    + cam_pos: math.Vec3 (.{})
+    + cam_right: math.Vec3 (.{ x: 1, y: 0, z: 0 })
+    + cam_up: math.Vec3 (.{ x: 0, y: 1, z: 0 })
+    + time: f32 (0)
+    // Moonlight; the art bake leaves it out so it can cast live shadows
+    + sun_dir: math.Vec3 (.{ x: 0.277, y: 0.866, z: -0.416 })
+    + sun_color: math.Vec3 (.{ x: 0.77, y: 1.06, z: 1.60 })
+    + haze: f32 (0.013)
+    + reactor_pulse: f32 (1.0)
+    + exposure: f32 (1.8)
+    + bloom_intensity: f32 (0.075)
+    + chroma_kick: f32 (0.0)
+    + flash_amount: f32 (0.0)
+    + flash_color: math.Vec3 (.{ x: 0.65, y: 0.35, z: 1.0 })
+    + draws: Array[DrawItem] (.{})
+    + static_lights: Array[PointLight] (.{})  // baked: only add their highlight
+    + lights: Array[PointLight] (.{})
+    + particles: Array[ParticleInstance] (.{})
+    + vm_particles: Array[ParticleInstance] (.{})  // drawn over the weapon
+    + hud_verts: Array[HudVertex] (.{})
+    + hud_rects: Array[HudRect] (.{})       // atlas layout, set once at startup
+
+    + fn clear() {
+        this.draws.clear()
+        this.static_lights.clear()
+        this.lights.clear()
+        this.particles.clear()
+        this.vm_particles.clear()
+        this.hud_verts.clear()
+    }
+
+    + fn add_light(pos: math.Vec3, radius: f32, color: math.Vec3, intensity: f32, haze: f32 (1.0)) {
+        this.lights.append(PointLight { pos: pos, radius: radius, color: color, intensity: intensity, haze: haze })
+    }
+
+    /// Adds a textured quad; positions in NDC (y up), `uv` in atlas pixels.
+    + fn add_hud_quad(p: local &[math.Vec2 x 4], u0: f32, v0: f32, u1: f32, v1: f32, c: math.Vec4) {
+        if this.hud_verts.length + 6 > MAX_HUD_VERTS : return
+        let s: f32 = 1.0 / 1024.0
+        let a = HudVertex { x: p[0].x, y: p[0].y, u: u0 * s, v: v0 * s, r: c.x, g: c.y, b: c.z, a: c.w }
+        let b = HudVertex { x: p[1].x, y: p[1].y, u: u1 * s, v: v0 * s, r: c.x, g: c.y, b: c.z, a: c.w }
+        let d = HudVertex { x: p[2].x, y: p[2].y, u: u1 * s, v: v1 * s, r: c.x, g: c.y, b: c.z, a: c.w }
+        let e = HudVertex { x: p[3].x, y: p[3].y, u: u0 * s, v: v1 * s, r: c.x, g: c.y, b: c.z, a: c.w }
+        this.hud_verts.append(a)
+        this.hud_verts.append(b)
+        this.hud_verts.append(d)
+        this.hud_verts.append(a)
+        this.hud_verts.append(d)
+        this.hud_verts.append(e)
+    }
+}
+
+fn load_spv(dev: sdl.GpuDevice, name: String, stage: i32, samplers: u32, ubos: u32) sdl.GpuShader !sdl.SdlError {
+    let path = "assets/shaders/" + name + ".spv"
+    let bytes = fs.read(path) ! throw .failed("Missing shader SPIR-V: " + path)
+    return dev.create_shader(bytes, stage, "main", sdl.GPU_SHADERFORMAT_SPIRV, samplers, 0, 0, ubos) !>
+}
+
+fn calc_mip_levels(w: u32, h: u32) u32 {
+    let m = w > h ? w : h
+    let lv: u32 = 1
+    while m > 1 {
+        m >>= 1
+        lv++
+    }
+    return lv
+}
+
+fn blend(src: i32, dst: i32) sdl.GpuColorTargetBlendState {
+    return sdl.GpuColorTargetBlendState {
+        src_color_blendfactor: src
+        dst_color_blendfactor: dst
+        color_blend_op: sdl.GPU_BLENDOP_ADD
+        src_alpha_blendfactor: sdl.GPU_BLENDFACTOR_ONE
+        dst_alpha_blendfactor: sdl.GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+        alpha_blend_op: sdl.GPU_BLENDOP_ADD
+        enable_blend: true
+    }
+}
+
+fn depth_state(test: i32, write: bool) sdl.GpuDepthStencilState {
+    return sdl.GpuDepthStencilState { compare_op: test, enable_depth_test: true, enable_depth_write: write }
+}
+
+fn bind(tex: sdl.GpuTexture, sampler: sdl.GpuSampler) sdl.GpuTextureSamplerBinding {
+    return sdl.GpuTextureSamplerBinding { texture: tex.handle, sampler: sampler.handle }
+}
+
+fn make_sampler(dev: sdl.GpuDevice, filter: i32, mip: i32, address: i32, aniso: f32) sdl.GpuSampler !sdl.SdlError {
+    return dev.create_sampler(sdl.GpuSamplerCreateInfo {
+        min_filter: filter
+        mag_filter: filter
+        mipmap_mode: mip
+        address_mode_u: address
+        address_mode_v: address
+        address_mode_w: address
+        max_anisotropy: aniso
+        enable_anisotropy: aniso > 1.0
+    }) !>
+}
+
+/// Light probes, lightmap, reflections and other textures every world shader reads.
+class WorldTextures {
+    lightmap: sdl.GpuTexture
+    env: sdl.GpuTexture
+    sky: sdl.GpuTexture
+    noise: sdl.GpuTexture
+    smoke: sdl.GpuTexture
+    probe_r: sdl.GpuTexture
+    probe_g: sdl.GpuTexture
+    probe_b: sdl.GpuTexture
+    hud: sdl.GpuTexture
+
+    static fn load(dev: sdl.GpuDevice) WorldTextures !sdl.SdlError {
+        return WorldTextures {
+            lightmap: load_tex(dev, "assets/textures/lightmap.tex") !>
+            env: load_tex(dev, "assets/textures/env.tex") !>
+            sky: load_tex(dev, "assets/textures/sky.tex") !>
+            noise: load_tex(dev, "assets/textures/noise.tex") !>
+            smoke: load_tex(dev, "assets/textures/smoke.tex") !>
+            probe_r: load_tex(dev, "assets/textures/probe_r.tex", true) !>
+            probe_g: load_tex(dev, "assets/textures/probe_g.tex", true) !>
+            probe_b: load_tex(dev, "assets/textures/probe_b.tex", true) !>
+            hud: load_tex(dev, "assets/textures/hud.tex") !>
+        }
+    }
+
+    fn release() {
+        this.lightmap.release()
+        this.env.release()
+        this.sky.release()
+        this.noise.release()
+        this.smoke.release()
+        this.probe_r.release()
+        this.probe_g.release()
+        this.probe_b.release()
+        this.hud.release()
+    }
+}
+
++ class Renderer {
+    + dev: sdl.GpuDevice
+    + window: sdl.Window
+    + width: u32
+    + height: u32
+    + hud_rects: Array[HudRect]
+    + capture_path: ?String (null)    // set to save the next frame as TGA
+    swap_fmt: i32
+    depth_fmt: i32
+    samples: i32
+
+    sampler_repeat: sdl.GpuSampler
+    sampler_clamp: sdl.GpuSampler
+    sampler_shadow: sdl.GpuSampler
+    world: WorldTextures
+
+    shadow_pipe: sdl.GpuGraphicsPipeline
+    pbr_pipe: sdl.GpuGraphicsPipeline
+    emissive_pipe: sdl.GpuGraphicsPipeline
+    field_pipe: sdl.GpuGraphicsPipeline
+    skybox_pipe: sdl.GpuGraphicsPipeline
+    particle_pipe: sdl.GpuGraphicsPipeline
+    bloom_down_pipe: sdl.GpuGraphicsPipeline
+    bloom_up_pipe: sdl.GpuGraphicsPipeline
+    tonemap_pipe: sdl.GpuGraphicsPipeline
+    hud_pipe: sdl.GpuGraphicsPipeline
+
+    color_ms: sdl.GpuTexture
+    depth_ms: sdl.GpuTexture
+    hdr_tex: sdl.GpuTexture
+    shadow_tex: sdl.GpuTexture
+    bloom_mips: Array[sdl.GpuTexture] (.{})
+
+    particle_vb: sdl.GpuBuffer
+    particle_tb: sdl.GpuTransferBuffer
+    hud_vb: sdl.GpuBuffer
+    hud_tb: sdl.GpuTransferBuffer
+
+    + static fn create(window: sdl.Window, width: u32, height: u32) Renderer !sdl.SdlError {
+        let dev = sdl.GpuDevice.create(sdl.GPU_SHADERFORMAT_SPIRV, false) !>
+        dev.claim_window(window) !>
+        if dev.supports_present_mode(window, sdl.GPU_PRESENTMODE_MAILBOX) {
+            dev.set_swapchain_parameters(window, sdl.GPU_SWAPCHAINCOMPOSITION_SDR, sdl.GPU_PRESENTMODE_MAILBOX) _
+        }
+        let swap_fmt = dev.swapchain_texture_format(window)
+        let hdr_fmt: i32 = sdl.GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
+        let depth_fmt: i32 = dev.supports_texture_format(sdl.GPU_TEXTUREFORMAT_D32_FLOAT, sdl.GPU_TEXTURETYPE_2D, sdl.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.GPU_TEXTUREUSAGE_SAMPLER)
+            ? sdl.GPU_TEXTUREFORMAT_D32_FLOAT : sdl.GPU_TEXTUREFORMAT_D16_UNORM
+        let samples: i32 = dev.supports_sample_count(hdr_fmt, sdl.GPU_SAMPLECOUNT_4) && dev.supports_sample_count(depth_fmt, sdl.GPU_SAMPLECOUNT_4)
+            ? sdl.GPU_SAMPLECOUNT_4 : sdl.GPU_SAMPLECOUNT_2
+
+        let sampler_repeat = make_sampler(dev, sdl.GPU_FILTER_LINEAR, sdl.GPU_SAMPLERMIPMAPMODE_LINEAR, sdl.GPU_SAMPLERADDRESSMODE_REPEAT, 8.0) !>
+        let sampler_clamp = make_sampler(dev, sdl.GPU_FILTER_LINEAR, sdl.GPU_SAMPLERMIPMAPMODE_LINEAR, sdl.GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, 1.0) !>
+        let sampler_shadow = make_sampler(dev, sdl.GPU_FILTER_NEAREST, sdl.GPU_SAMPLERMIPMAPMODE_NEAREST, sdl.GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, 1.0) !>
+        let world = WorldTextures.load(dev) !>
+
+        // WorldVertex layout (44 bytes)
+        let mesh_vb: [sdl.GpuVertexBufferDescription x 1] = {
+            sdl.GpuVertexBufferDescription { slot: 0, pitch: size_of(WorldVertex).to(u32), input_rate: sdl.GPU_VERTEXINPUTRATE_VERTEX }
+        }
+        let mesh_attrs: [sdl.GpuVertexAttribute x 6] = {
+            sdl.GpuVertexAttribute { location: 0, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT3, offset: 0 }
+            sdl.GpuVertexAttribute { location: 1, format: sdl.GPU_VERTEXELEMENTFORMAT_SHORT4_NORM, offset: 12 }
+            sdl.GpuVertexAttribute { location: 2, format: sdl.GPU_VERTEXELEMENTFORMAT_BYTE4_NORM, offset: 20 }
+            sdl.GpuVertexAttribute { location: 3, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 24 }
+            sdl.GpuVertexAttribute { location: 4, format: sdl.GPU_VERTEXELEMENTFORMAT_USHORT2_NORM, offset: 32 }
+            sdl.GpuVertexAttribute { location: 5, format: sdl.GPU_VERTEXELEMENTFORMAT_HALF4, offset: 36 }
+        }
+        let pos_attr: [sdl.GpuVertexAttribute x 1] = {
+            sdl.GpuVertexAttribute { location: 0, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT3, offset: 0 }
+        }
+        let ms = sdl.GpuMultisampleState { sample_count: samples }
+        let no_cull = sdl.GpuRasterizerState { enable_depth_clip: true }
+        let opaque: [sdl.GpuColorTargetDescription x 1] = { sdl.GpuColorTargetDescription { format: hdr_fmt } }
+        let additive: [sdl.GpuColorTargetDescription x 1] = {
+            sdl.GpuColorTargetDescription { format: hdr_fmt, blend_state: blend(sdl.GPU_BLENDFACTOR_ONE, sdl.GPU_BLENDFACTOR_ONE) }
+        }
+        let premultiplied: [sdl.GpuColorTargetDescription x 1] = {
+            sdl.GpuColorTargetDescription { format: hdr_fmt, blend_state: blend(sdl.GPU_BLENDFACTOR_ONE, sdl.GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA) }
+        }
+
+        // Shadow map
+        let sh_vs = load_spv(dev, "shadow.vert", sdl.GPU_SHADERSTAGE_VERTEX, 0, 1) !>
+        let sh_fs = load_spv(dev, "shadow.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 0, 0) !>
+        let shadow_pipe = dev.create_graphics_pipeline_slices(
+            sh_vs, sh_fs, .{},
+            vertex_buffers: mesh_vb,
+            vertex_attributes: pos_attr,
+            depth_stencil_format: depth_fmt,
+            has_depth_stencil_target: true,
+            rasterizer_state: no_cull,
+            depth_stencil_state: depth_state(sdl.GPU_COMPAREOP_LESS, true)
+        ) !>
+        sh_vs.release()
+        sh_fs.release()
+
+        // World geometry: lit, unlit, additive energy
+        let mesh_vs = load_spv(dev, "mesh.vert", sdl.GPU_SHADERSTAGE_VERTEX, 0, 2) !>
+        let pbr_fs = load_spv(dev, "pbr.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 11, 3) !>
+        let pbr_pipe = dev.create_graphics_pipeline_slices(
+            mesh_vs, pbr_fs, opaque,
+            vertex_buffers: mesh_vb,
+            vertex_attributes: mesh_attrs,
+            depth_stencil_format: depth_fmt,
+            has_depth_stencil_target: true,
+            rasterizer_state: no_cull,
+            multisample_state: ms,
+            depth_stencil_state: depth_state(sdl.GPU_COMPAREOP_LESS, true)
+        ) !>
+        pbr_fs.release()
+        let em_fs = load_spv(dev, "emissive.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 0, 3) !>
+        let emissive_pipe = dev.create_graphics_pipeline_slices(
+            mesh_vs, em_fs, opaque,
+            vertex_buffers: mesh_vb,
+            vertex_attributes: mesh_attrs,
+            depth_stencil_format: depth_fmt,
+            has_depth_stencil_target: true,
+            rasterizer_state: no_cull,
+            multisample_state: ms,
+            depth_stencil_state: depth_state(sdl.GPU_COMPAREOP_LESS, true)
+        ) !>
+        em_fs.release()
+        let field_fs = load_spv(dev, "field.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 0, 3) !>
+        let field_pipe = dev.create_graphics_pipeline_slices(
+            mesh_vs, field_fs, additive,
+            vertex_buffers: mesh_vb,
+            vertex_attributes: mesh_attrs,
+            depth_stencil_format: depth_fmt,
+            has_depth_stencil_target: true,
+            rasterizer_state: no_cull,
+            multisample_state: ms,
+            depth_stencil_state: depth_state(sdl.GPU_COMPAREOP_LESS, false)
+        ) !>
+        field_fs.release()
+        mesh_vs.release()
+
+        // Sky panorama behind everything
+        let fs_vs = load_spv(dev, "fullscreen.vert", sdl.GPU_SHADERSTAGE_VERTEX, 0, 0) !>
+        let sky_fs = load_spv(dev, "skybox.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 1, 3) !>
+        let skybox_pipe = dev.create_graphics_pipeline_slices(
+            fs_vs, sky_fs, opaque,
+            depth_stencil_format: depth_fmt,
+            has_depth_stencil_target: true,
+            multisample_state: ms,
+            depth_stencil_state: depth_state(sdl.GPU_COMPAREOP_LESS_OR_EQUAL, false)
+        ) !>
+        sky_fs.release()
+
+        // Instanced particles
+        let part_vs = load_spv(dev, "particle.vert", sdl.GPU_SHADERSTAGE_VERTEX, 0, 1) !>
+        let part_fs = load_spv(dev, "particle.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 2, 1) !>
+        let part_vb: [sdl.GpuVertexBufferDescription x 1] = {
+            sdl.GpuVertexBufferDescription { slot: 0, pitch: size_of(ParticleInstance).to(u32), input_rate: sdl.GPU_VERTEXINPUTRATE_INSTANCE }
+        }
+        let part_attrs: [sdl.GpuVertexAttribute x 3] = {
+            sdl.GpuVertexAttribute { location: 0, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 0 }
+            sdl.GpuVertexAttribute { location: 1, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 16 }
+            sdl.GpuVertexAttribute { location: 2, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 32 }
+        }
+        let particle_pipe = dev.create_graphics_pipeline_slices(
+            part_vs, part_fs, premultiplied,
+            vertex_buffers: part_vb,
+            vertex_attributes: part_attrs,
+            depth_stencil_format: depth_fmt,
+            has_depth_stencil_target: true,
+            multisample_state: ms,
+            depth_stencil_state: depth_state(sdl.GPU_COMPAREOP_LESS, false)
+        ) !>
+        part_vs.release()
+        part_fs.release()
+
+        // Post: bloom chain, tonemap + grade, HUD
+        let bdown_fs = load_spv(dev, "bloom_down.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 1, 1) !>
+        let bloom_down_pipe = dev.create_graphics_pipeline_slices(fs_vs, bdown_fs, opaque) !>
+        bdown_fs.release()
+        let bup_fs = load_spv(dev, "bloom_up.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 1, 1) !>
+        let bloom_up_pipe = dev.create_graphics_pipeline_slices(fs_vs, bup_fs, additive) !>
+        bup_fs.release()
+        let tm_fs = load_spv(dev, "tonemap.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 2, 1) !>
+        let swap_ct: [sdl.GpuColorTargetDescription x 1] = { sdl.GpuColorTargetDescription { format: swap_fmt } }
+        let tonemap_pipe = dev.create_graphics_pipeline_slices(fs_vs, tm_fs, swap_ct) !>
+        tm_fs.release()
+        fs_vs.release()
+
+        let hud_vs = load_spv(dev, "hud.vert", sdl.GPU_SHADERSTAGE_VERTEX, 0, 0) !>
+        let hud_fs = load_spv(dev, "hud.frag", sdl.GPU_SHADERSTAGE_FRAGMENT, 1, 0) !>
+        let hud_vb_desc: [sdl.GpuVertexBufferDescription x 1] = {
+            sdl.GpuVertexBufferDescription { slot: 0, pitch: size_of(HudVertex).to(u32), input_rate: sdl.GPU_VERTEXINPUTRATE_VERTEX }
+        }
+        let hud_attrs: [sdl.GpuVertexAttribute x 3] = {
+            sdl.GpuVertexAttribute { location: 0, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 0 }
+            sdl.GpuVertexAttribute { location: 1, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 8 }
+            sdl.GpuVertexAttribute { location: 2, format: sdl.GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 16 }
+        }
+        let hud_ct: [sdl.GpuColorTargetDescription x 1] = {
+            sdl.GpuColorTargetDescription { format: swap_fmt, blend_state: blend(sdl.GPU_BLENDFACTOR_SRC_ALPHA, sdl.GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA) }
+        }
+        let hud_pipe = dev.create_graphics_pipeline_slices(hud_vs, hud_fs, hud_ct, vertex_buffers: hud_vb_desc, vertex_attributes: hud_attrs) !>
+        hud_vs.release()
+        hud_fs.release()
+
+        let p_bytes = (MAX_PARTICLES * size_of(ParticleInstance)).to(u32)
+        let h_bytes = (MAX_HUD_VERTS * size_of(HudVertex)).to(u32)
+        return Renderer {
+            dev: dev
+            window: window
+            width: width
+            height: height
+            hud_rects: load_hud_rects("assets/textures/hud.fnt") !>
+            swap_fmt: swap_fmt
+            depth_fmt: depth_fmt
+            samples: samples
+            sampler_repeat: sampler_repeat
+            sampler_clamp: sampler_clamp
+            sampler_shadow: sampler_shadow
+            world: world
+            shadow_pipe: shadow_pipe
+            pbr_pipe: pbr_pipe
+            emissive_pipe: emissive_pipe
+            field_pipe: field_pipe
+            skybox_pipe: skybox_pipe
+            particle_pipe: particle_pipe
+            bloom_down_pipe: bloom_down_pipe
+            bloom_up_pipe: bloom_up_pipe
+            tonemap_pipe: tonemap_pipe
+            hud_pipe: hud_pipe
+            color_ms: create_target(dev, hdr_fmt, sdl.GPU_TEXTUREUSAGE_COLOR_TARGET, width, height, samples) !>
+            depth_ms: create_target(dev, depth_fmt, sdl.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, width, height, samples) !>
+            hdr_tex: create_target(dev, hdr_fmt, sdl.GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.GPU_TEXTUREUSAGE_SAMPLER, width, height) !>
+            shadow_tex: create_target(dev, depth_fmt, sdl.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.GPU_TEXTUREUSAGE_SAMPLER, SHADOW_SIZE, SHADOW_SIZE) !>
+            bloom_mips: create_bloom_chain(dev, width, height) !>
+            particle_vb: dev.create_buffer(sdl.GPU_BUFFERUSAGE_VERTEX, p_bytes) !>
+            particle_tb: dev.create_transfer_buffer(p_bytes) !>
+            hud_vb: dev.create_buffer(sdl.GPU_BUFFERUSAGE_VERTEX, h_bytes) !>
+            hud_tb: dev.create_transfer_buffer(h_bytes) !>
+        }
+    }
+
+    + fn resize(w: u32, h: u32) !sdl.SdlError {
+        if w == 0 || h == 0 || (w == this.width && h == this.height) : return
+        this.dev.wait_idle() !>
+        this.release_targets()
+        this.width = w
+        this.height = h
+        let hdr_fmt: i32 = sdl.GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
+        this.color_ms = create_target(this.dev, hdr_fmt, sdl.GPU_TEXTUREUSAGE_COLOR_TARGET, w, h, this.samples) !>
+        this.depth_ms = create_target(this.dev, this.depth_fmt, sdl.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, w, h, this.samples) !>
+        this.hdr_tex = create_target(this.dev, hdr_fmt, sdl.GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.GPU_TEXTUREUSAGE_SAMPLER, w, h) !>
+        this.bloom_mips = create_bloom_chain(this.dev, w, h) !>
+    }
+
+    fn release_targets() {
+        this.color_ms.release()
+        this.depth_ms.release()
+        this.hdr_tex.release()
+        each this.bloom_mips as bm : bm.release()
+    }
+
+    + fn load_mesh(name: String) GpuMesh !sdl.SdlError {
+        return load_mesh(this.dev, "assets/meshes/" + name + ".mesh") !>
+    }
+
+    + fn upload_mesh(verts: Array[gltf.Vertex], indices: Array[u32]) GpuMesh !sdl.SdlError {
+        let packed = pack_vertices(verts)
+        let vb_size = (packed.length * size_of(WorldVertex)).to(u32)
+        let ib_size = (indices.length * 4).to(u32)
+        let vb = this.dev.create_buffer(sdl.GPU_BUFFERUSAGE_VERTEX, vb_size) !>
+        let ib = this.dev.create_buffer(sdl.GPU_BUFFERUSAGE_INDEX, ib_size) !>
+        let tb = this.dev.create_transfer_buffer(vb_size + ib_size) !>
+        defer tb.release()
+        tb.write_slice(packed.view(), 0, false) !>
+        tb.write_slice(indices.view(), vb_size.to(uint), false) !>
+        let cmd = this.dev.acquire_command_buffer() !>
+        let cp = cmd.begin_copy_pass() !>
+        cp.upload_to_buffer(
+            sdl.GpuTransferBufferLocation { transfer_buffer: tb.handle, offset: 0 },
+            sdl.GpuBufferRegion { buffer: vb.handle, offset: 0, size: vb_size }
+        )
+        cp.upload_to_buffer(
+            sdl.GpuTransferBufferLocation { transfer_buffer: tb.handle, offset: vb_size },
+            sdl.GpuBufferRegion { buffer: ib.handle, offset: 0, size: ib_size }
+        )
+        cp.end()
+        cmd.submit() !>
+        return GpuMesh { vb: vb, ib: ib, index_count: indices.length.to(u32) }
+    }
+
+    + fn upload_texture(img: gltf.TextureImage, generate_mips: bool (true)) sdl.GpuTexture !sdl.SdlError {
+        let levels = (generate_mips && img.width >= 2 && img.height >= 2) ? calc_mip_levels(img.width, img.height) : 1
+        let usage: u32 = sdl.GPU_TEXTUREUSAGE_SAMPLER | (levels > 1 ? sdl.GPU_TEXTUREUSAGE_COLOR_TARGET : 0)
+        let tex = this.dev.create_texture(sdl.GpuTextureCreateInfo {
+            type: sdl.GPU_TEXTURETYPE_2D
+            format: sdl.GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+            usage: usage
+            width: img.width
+            height: img.height
+            layer_count_or_depth: 1
+            num_levels: levels
+        }) !>
+        let bytes = (img.width * img.height * 4)
+        let tb = this.dev.create_transfer_buffer(bytes) !>
+        defer tb.release()
+        tb.write_bytes(img.rgba, 0, false) !>
+
+        let cmd = this.dev.acquire_command_buffer() !>
+        let cp = cmd.begin_copy_pass() !>
+        cp.upload_to_texture(
+            sdl.GpuTextureTransferInfo { transfer_buffer: tb.handle, offset: 0, pixels_per_row: img.width, rows_per_layer: img.height },
+            sdl.GpuTextureRegion { texture: tex.handle, mip_level: 0, layer: 0, x: 0, y: 0, z: 0, w: img.width, h: img.height, d: 1 }
+        )
+        cp.end()
+        if levels > 1 : cmd.generate_mipmaps(tex)
+        cmd.submit() !>
+        return tex
+    }
+
+    /// Loads assets/textures/{name}_{albedo,normal,orm}.tex, plus _emissive.tex when `emissive` > 0.
+    + fn load_material(name: String, lit: f32, emissive: f32 (0.0)) GpuMaterial !sdl.SdlError {
+        let base = "assets/textures/" + name
+        return GpuMaterial {
+            albedo: load_tex(this.dev, base + "_albedo.tex") !>
+            normal: load_tex(this.dev, base + "_normal.tex") !>
+            orm: load_tex(this.dev, base + "_orm.tex") !>
+            emissive: emissive > 0.0 ? (load_tex(this.dev, base + "_emissive.tex") !>) : (this.upload_texture(solid_texture(0, 0, 0, 255), false) !>)
+            emissive_strength: emissive
+            lit: lit
+        }
+    }
+
+    + fn render_frame(scene: FrameScene) !sdl.SdlError {
+        let cmd = this.dev.acquire_command_buffer() !>
+        let swap = cmd.wait_and_acquire_swapchain_texture(this.window) !>
+        if !swap.valid {
+            cmd.submit() _
+            return
+        }
+        if swap.width != this.width || swap.height != this.height {
+            cmd.submit() _
+            this.resize(swap.width, swap.height) !>
+            return
+        }
+
+        // Dynamic vertex data: world particles first, weapon particles behind them
+        let vm_count = scene.vm_particles.length < 64 ? scene.vm_particles.length : 64
+        let p_max = MAX_PARTICLES.to(uint) - vm_count
+        let p_count = scene.particles.length < p_max ? scene.particles.length : p_max
+        let h_count = scene.hud_verts.length
+        let p_size = size_of(ParticleInstance)
+        if p_count > 0 : this.particle_tb.write_slice(scene.particles.view(0, p_count), 0, true) !>
+        if vm_count > 0 : this.particle_tb.write_slice(scene.vm_particles.view(0, vm_count), p_count * p_size, p_count == 0) !>
+        if h_count > 0 : this.hud_tb.write_slice(scene.hud_verts.view(), 0, true) !>
+        if p_count + vm_count + h_count > 0 {
+            let cp = cmd.begin_copy_pass() !>
+            if p_count + vm_count > 0 {
+                cp.upload_to_buffer(
+                    sdl.GpuTransferBufferLocation { transfer_buffer: this.particle_tb.handle, offset: 0 },
+                    sdl.GpuBufferRegion { buffer: this.particle_vb.handle, offset: 0, size: ((p_count + vm_count) * p_size).to(u32) },
+                    true
+                )
+            }
+            if h_count > 0 {
+                cp.upload_to_buffer(
+                    sdl.GpuTransferBufferLocation { transfer_buffer: this.hud_tb.handle, offset: 0 },
+                    sdl.GpuBufferRegion { buffer: this.hud_vb.handle, offset: 0, size: (h_count * size_of(HudVertex)).to(u32) },
+                    true
+                )
+            }
+            cp.end()
+        }
+
+        // Moon shadow map covering the entire arena
+        let sun_dir = scene.sun_dir.normalized()
+        let light_view = math.Mat4.look_at_rh(sun_dir.scale(48.0), math.Vec3.new(0, 3, 0), math.Vec3.new(0, 0, 1))
+        let light_vp = math.Mat4.ortho_rh(-34.0, 34.0, -34.0, 34.0, 4.0, 110.0).mul(light_view)
+        let sh_depth = sdl.GpuDepthStencilTargetInfo {
+            texture: this.shadow_tex.handle
+            clear_depth: 1.0
+            load_op: sdl.GPU_LOADOP_CLEAR
+            store_op: sdl.GPU_STOREOP_STORE
+            cycle: true
+        }
+        let sh_pass = cmd.begin_render_pass(.{}, &sh_depth) !>
+        sh_pass.bind_pipeline(this.shadow_pipe)
+        each scene.draws as &d {
+            if !d.cast_shadow || d.pass != PASS_OPAQUE : continue
+            let s_ubo = ShadowUbo { light_vp: light_vp, model: d.model }
+            cmd.push_vertex_uniform_data(0, &s_ubo)
+            draw_mesh(sh_pass, d.mesh)
+        }
+        sh_pass.end()
+
+        // Per-frame uniforms: baked lights first, then dynamic ones
+        let l_ubo = LightsUbo {}
+        let n_static = pack_lights(&l_ubo, scene.static_lights, 0)
+        let n_lights = pack_lights(&l_ubo, scene.lights, n_static)
+        let frame = FrameUbo {
+            light_vp: light_vp
+            cam_pos_time: math.Vec4.from_vec3(scene.cam_pos, scene.time)
+            sun_dir: math.Vec4.from_vec3(sun_dir, 0)
+            sun_color: math.Vec4.from_vec3(scene.sun_color, 0)
+            counts: math.Vec4.new(n_static.to(f32), n_lights.to(f32), scene.haze, scene.reactor_pulse)
+            cam_right: math.Vec4.from_vec3(scene.cam_right, 0)
+            cam_up: math.Vec4.from_vec3(scene.cam_up, 0)
+        }
+        let view_proj = scene.proj.mul(scene.view)
+        let p_ubo = ParticleVertUbo {
+            view_proj: view_proj
+            cam_right: frame.cam_right
+            cam_up: frame.cam_up
+            cam_pos_time: frame.cam_pos_time
+        }
+        let p_time = math.Vec4.new(scene.time, 0, 0, 0)
+
+        // Main HDR pass
+        let main_ct: [sdl.GpuColorTargetInfo x 1] = {
+            sdl.GpuColorTargetInfo {
+                texture: this.color_ms.handle
+                load_op: sdl.GPU_LOADOP_CLEAR
+                store_op: sdl.GPU_STOREOP_STORE
+                cycle: true
+            }
+        }
+        let main_depth = sdl.GpuDepthStencilTargetInfo {
+            texture: this.depth_ms.handle
+            clear_depth: 1.0
+            load_op: sdl.GPU_LOADOP_CLEAR
+            store_op: sdl.GPU_STOREOP_DONT_CARE
+            cycle: true
+        }
+        let rp = cmd.begin_render_pass(main_ct, &main_depth) !>
+        this.draw_world(cmd, rp, scene, PASS_OPAQUE, view_proj, &frame, &l_ubo)
+        this.draw_world(cmd, rp, scene, PASS_EMISSIVE, view_proj, &frame, &l_ubo)
+
+        rp.bind_pipeline(this.skybox_pipe)
+        cmd.push_fragment_uniform_data(0, &frame)
+        cmd.push_fragment_uniform_data(1, &l_ubo)
+        let view_no_trans = scene.view
+        view_no_trans.m[12] = 0.0
+        view_no_trans.m[13] = 0.0
+        view_no_trans.m[14] = 0.0
+        let inv_view_proj = scene.proj.mul(view_no_trans).inverse()
+        cmd.push_fragment_uniform_data(2, &inv_view_proj)
+        let ssb: [sdl.GpuTextureSamplerBinding x 1] = { bind(this.world.sky, this.sampler_repeat) }
+        rp.bind_fragment_samplers(0, ssb)
+        rp.draw(3)
+
+        this.draw_world(cmd, rp, scene, PASS_FIELD, view_proj, &frame, &l_ubo)
+        this.draw_particles(cmd, rp, &p_ubo, &p_time, p_count, 0)
+        rp.end()
+
+        // Weapon pass: fresh depth so the weapon never clips into walls, then resolve
+        let vm_ct: [sdl.GpuColorTargetInfo x 1] = {
+            sdl.GpuColorTargetInfo {
+                texture: this.color_ms.handle
+                load_op: sdl.GPU_LOADOP_LOAD
+                store_op: sdl.GPU_STOREOP_RESOLVE
+                resolve_texture: this.hdr_tex.handle
+                cycle_resolve_texture: true
+            }
+        }
+        main_depth.cycle = false
+        let vm_pass = cmd.begin_render_pass(vm_ct, &main_depth) !>
+        let weapon_vp = scene.weapon_proj.mul(scene.view)
+        this.draw_world(cmd, vm_pass, scene, PASS_VIEWMODEL, weapon_vp, &frame, &l_ubo)
+        p_ubo.view_proj = weapon_vp
+        this.draw_particles(cmd, vm_pass, &p_ubo, &p_time, vm_count, p_count)
+        vm_pass.end()
+
+        // Bloom: threshold + downsample, then add back up the chain
+        let src_tex = this.hdr_tex
+        let bi: uint = 0
+        while bi < this.bloom_mips.length {
+            let dst_tex = this.bloom_mips.get(bi) ! break
+            let bct: [sdl.GpuColorTargetInfo x 1] = {
+                sdl.GpuColorTargetInfo { texture: dst_tex.handle, load_op: sdl.GPU_LOADOP_DONT_CARE, cycle: true }
+            }
+            let bp = cmd.begin_render_pass(bct, null) !>
+            bp.bind_pipeline(this.bloom_down_pipe)
+            let bd = math.Vec4.new(1.0 / src_tex.width.to(f32), 1.0 / src_tex.height.to(f32), bi == 0 ? 1.1 / scene.exposure : 0.0, 0.35)
+            cmd.push_fragment_uniform_data(0, &bd)
+            let bsb: [sdl.GpuTextureSamplerBinding x 1] = { bind(src_tex, this.sampler_clamp) }
+            bp.bind_fragment_samplers(0, bsb)
+            bp.draw(3)
+            bp.end()
+            src_tex = dst_tex
+            bi++
+        }
+        let ui: int = this.bloom_mips.length.to(int) - 1
+        while ui > 0 {
+            let small_tex = this.bloom_mips.get(ui.to(uint)) ! break
+            let big_tex = this.bloom_mips.get((ui - 1).to(uint)) ! break
+            let uct: [sdl.GpuColorTargetInfo x 1] = {
+                sdl.GpuColorTargetInfo { texture: big_tex.handle, load_op: sdl.GPU_LOADOP_LOAD }
+            }
+            let up = cmd.begin_render_pass(uct, null) !>
+            up.bind_pipeline(this.bloom_up_pipe)
+            let bu = math.Vec4.new(1.25 / small_tex.width.to(f32), 1.25 / small_tex.height.to(f32), 0.72, 0.0)
+            cmd.push_fragment_uniform_data(0, &bu)
+            let usb: [sdl.GpuTextureSamplerBinding x 1] = { bind(small_tex, this.sampler_clamp) }
+            up.bind_fragment_samplers(0, usb)
+            up.draw(3)
+            up.end()
+            ui--
+        }
+
+        // Tonemap + grade + HUD, to the swapchain or to a texture that gets saved
+        let shot: ?sdl.GpuTexture = null
+        if isset(this.capture_path) {
+            shot = create_target(this.dev, this.swap_fmt, sdl.GPU_TEXTUREUSAGE_COLOR_TARGET, this.width, this.height) !>
+        }
+        let final_ct: [sdl.GpuColorTargetInfo x 1] = {
+            sdl.GpuColorTargetInfo { texture: isset(shot) ? shot.handle : swap.texture, load_op: sdl.GPU_LOADOP_DONT_CARE }
+        }
+        let fp = cmd.begin_render_pass(final_ct, null) !>
+        fp.bind_pipeline(this.tonemap_pipe)
+        let tm_ubo = TonemapUbo {
+            params: math.Vec4.new(scene.exposure, scene.bloom_intensity, scene.chroma_kick, scene.flash_amount)
+            flash_time: math.Vec4.from_vec3(scene.flash_color, scene.time)
+            shadows: math.Vec4.new(0.86, 0.98, 1.16, 0.030)
+            highs: math.Vec4.new(1.04, 1.0, 0.95, 0.88)
+        }
+        cmd.push_fragment_uniform_data(0, &tm_ubo)
+        let bloom_top = this.bloom_mips.get(0) ! this.hdr_tex
+        let tsb: [sdl.GpuTextureSamplerBinding x 2] = { bind(this.hdr_tex, this.sampler_clamp), bind(bloom_top, this.sampler_clamp) }
+        fp.bind_fragment_samplers(0, tsb)
+        fp.draw(3)
+        if h_count > 0 {
+            fp.bind_pipeline(this.hud_pipe)
+            let hsb: [sdl.GpuTextureSamplerBinding x 1] = { bind(this.world.hud, this.sampler_clamp) }
+            fp.bind_fragment_samplers(0, hsb)
+            let hvbb: [sdl.GpuBufferBinding x 1] = { sdl.GpuBufferBinding { buffer: this.hud_vb.handle, offset: 0 } }
+            fp.bind_vertex_buffers(0, hvbb)
+            fp.draw(h_count.to(u32))
+        }
+        fp.end()
+
+        if isset(shot) {
+            this.save_capture(cmd, shot, this.capture_path ?? "capture.tga") !>
+            this.capture_path = null
+            return
+        }
+        cmd.submit() !>
+    }
+
+    // Downloads `tex`, writes it as an uncompressed 32-bit TGA and submits `cmd`.
+    fn save_capture(cmd: sdl.GpuCommandBuffer, tex: sdl.GpuTexture, path: String) !sdl.SdlError {
+        let size = this.width * this.height * 4
+        let tb = this.dev.create_transfer_buffer(size, sdl.GPU_TRANSFERBUFFERUSAGE_DOWNLOAD) !>
+        let cp = cmd.begin_copy_pass() !>
+        cp.download_from_texture(
+            sdl.GpuTextureRegion { texture: tex.handle, w: this.width, h: this.height, d: 1 },
+            sdl.GpuTextureTransferInfo { transfer_buffer: tb.handle }
+        )
+        cp.end()
+        cmd.submit() !>
+        this.dev.wait_idle() !>
+        let out = [u8]{ 0 x 18 + size.to(uint) }
+        out[2] = 2
+        out[12] = (this.width & 0xFF).to(u8)
+        out[13] = (this.width >> 8).to(u8)
+        out[14] = (this.height & 0xFF).to(u8)
+        out[15] = (this.height >> 8).to(u8)
+        out[16] = 32
+        out[17] = 0x28
+        let p = tb.map(false) !>
+        @memcpy(p, out.data.@cast(ptr).@offset(18), size.to(uint))
+        tb.unmap()
+        tb.release()
+        tex.release()
+        // TGA is BGRA; swap when the swapchain is RGBA
+        if this.swap_fmt == sdl.GPU_TEXTUREFORMAT_R8G8B8A8_UNORM {
+            let i: uint = 18
+            while i < out.length {
+                let r = out[i]
+                out[i] = out[i + 2]
+                out[i + 2] = r
+                i += 4
+            }
+        }
+        fs.write(path, out) ! throw .failed("Cannot write " + path)
+    }
+
+    fn draw_particles(cmd: sdl.GpuCommandBuffer, rp: sdl.GpuRenderPass, ubo: local &ParticleVertUbo, time: local &math.Vec4, count: uint, first: uint) {
+        if count == 0 : return
+        rp.bind_pipeline(this.particle_pipe)
+        cmd.push_vertex_uniform_data(0, ubo)
+        cmd.push_fragment_uniform_data(0, time)
+        let sb: [sdl.GpuTextureSamplerBinding x 2] = { bind(this.world.noise, this.sampler_repeat), bind(this.world.smoke, this.sampler_clamp) }
+        rp.bind_fragment_samplers(0, sb)
+        let vb: [sdl.GpuBufferBinding x 1] = { sdl.GpuBufferBinding { buffer: this.particle_vb.handle, offset: 0 } }
+        rp.bind_vertex_buffers(0, vb)
+        rp.draw(6, count.to(u32), 0, first.to(u32))
+    }
+
+    fn draw_world(cmd: sdl.GpuCommandBuffer, rp: sdl.GpuRenderPass, scene: FrameScene, pass: int, view_proj: math.Mat4, frame: local &FrameUbo, lights: local &LightsUbo) {
+        let lit = pass == PASS_OPAQUE || pass == PASS_VIEWMODEL
+        rp.bind_pipeline(lit ? this.pbr_pipe : (pass == PASS_EMISSIVE ? this.emissive_pipe : this.field_pipe))
+        cmd.push_vertex_uniform_data(0, &view_proj)
+        cmd.push_fragment_uniform_data(0, frame)
+        cmd.push_fragment_uniform_data(1, lights)
+        if lit {
+            let w = this.world
+            let shared_tex: [sdl.GpuTextureSamplerBinding x 7] = {
+                bind(this.shadow_tex, this.sampler_shadow)
+                bind(w.env, this.sampler_clamp)
+                bind(w.lightmap, this.sampler_clamp)
+                bind(w.noise, this.sampler_repeat)
+                bind(w.probe_r, this.sampler_clamp)
+                bind(w.probe_g, this.sampler_clamp)
+                bind(w.probe_b, this.sampler_clamp)
+            }
+            rp.bind_fragment_samplers(4, shared_tex)
+        }
+        each scene.draws as &d {
+            if d.pass != pass : continue
+            let model = d.model
+            cmd.push_vertex_uniform_data(1, &model)
+            let m = d.mat
+            let m_ubo = MaterialUbo {
+                base: math.Vec4.new(m.base_color.x * d.tint.x, m.base_color.y * d.tint.y, m.base_color.z * d.tint.z, d.flash)
+                pbr: math.Vec4.new(m.metallic, m.roughness, m.emissive_strength, pass == PASS_VIEWMODEL ? LIT_VIEWMODEL : m.lit)
+                weather: math.Vec4.new(m.grime, m.streaks, m.wetness, m.wear)
+            }
+            cmd.push_fragment_uniform_data(2, &m_ubo)
+            if lit {
+                let sb: [sdl.GpuTextureSamplerBinding x 4] = {
+                    bind(m.albedo, this.sampler_repeat)
+                    bind(m.normal, this.sampler_repeat)
+                    bind(m.orm, this.sampler_repeat)
+                    bind(m.emissive, this.sampler_repeat)
+                }
+                rp.bind_fragment_samplers(0, sb)
+            }
+            draw_mesh(rp, d.mesh)
+        }
+    }
+
+    + fn destroy() {
+        this.dev.wait_idle() _
+        this.particle_vb.release()
+        this.particle_tb.release()
+        this.hud_vb.release()
+        this.hud_tb.release()
+        this.release_targets()
+        this.shadow_tex.release()
+        this.world.release()
+        this.shadow_pipe.release()
+        this.pbr_pipe.release()
+        this.emissive_pipe.release()
+        this.field_pipe.release()
+        this.skybox_pipe.release()
+        this.particle_pipe.release()
+        this.bloom_down_pipe.release()
+        this.bloom_up_pipe.release()
+        this.tonemap_pipe.release()
+        this.hud_pipe.release()
+        this.sampler_repeat.release()
+        this.sampler_clamp.release()
+        this.sampler_shadow.release()
+        this.dev.release_window(this.window)
+        this.dev.destroy()
+    }
+}
+
+fn draw_mesh(rp: sdl.GpuRenderPass, mesh: GpuMesh) {
+    let vb: [sdl.GpuBufferBinding x 1] = { sdl.GpuBufferBinding { buffer: mesh.vb.handle, offset: 0 } }
+    rp.bind_vertex_buffers(0, vb)
+    rp.bind_index_buffer(sdl.GpuBufferBinding { buffer: mesh.ib.handle, offset: 0 }, sdl.GPU_INDEXELEMENTSIZE_32BIT)
+    rp.draw_indexed(mesh.index_count)
+}
+
+// Appends `list` after `start` lights; returns the new count.
+fn pack_lights(u: local mut &LightsUbo, list: Array[PointLight], start: uint) uint {
+    let n = start
+    each list as l {
+        if n >= MAX_LIGHTS : break
+        u.pos_radius[n] = math.Vec4.from_vec3(l.pos, l.radius)
+        u.color_haze[n] = math.Vec4.from_vec3(l.color.scale(l.intensity), l.haze)
+        u.dir_cos[n] = math.Vec4.from_vec3(l.dir, l.cos_outer)
+        n++
+    }
+    return n
+}
+
+fn create_target(dev: sdl.GpuDevice, format: i32, usage: u32, w: u32, h: u32, samples: i32 (sdl.GPU_SAMPLECOUNT_1)) sdl.GpuTexture !sdl.SdlError {
+    return dev.create_texture(sdl.GpuTextureCreateInfo { format: format, usage: usage, width: w, height: h, sample_count: samples }) !>
+}
+
+fn create_bloom_chain(dev: sdl.GpuDevice, w: u32, h: u32) Array[sdl.GpuTexture] !sdl.SdlError {
+    let out = Array[sdl.GpuTexture]{}
+    let mw = w / 2
+    let mh = h / 2
+    let i: int = 0
+    while i < BLOOM_MIPS {
+        if mw < 2 : mw = 2
+        if mh < 2 : mh = 2
+        out.append(create_target(dev, sdl.GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, sdl.GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.GPU_TEXTUREUSAGE_SAMPLER, mw, mh) !>)
+        mw /= 2
+        mh /= 2
+        i++
+    }
+    return out
+}

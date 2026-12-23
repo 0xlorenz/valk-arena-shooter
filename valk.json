@@ -1,0 +1,25 @@
+{
+    "name": "valk-3d-game",
+    "src": "src",
+    "use": "0.12.0",
+    "require": {
+        "valk": {
+            "min": "0.12.0"
+        }
+    },
+    "dependencies": {
+        "sdl": {
+            "src": "github.com/0xlorenz/valk-sdl",
+            "current": "0.3.0",
+            "current_hash": "ec16f4eb233b91f318f070dda6364477241e5c1d",
+            "libs": true,
+            "version": "0.3.x"
+        },
+        "image": {
+            "src": "github.com/0xlorenz/valk-image",
+            "current": "0.4.2",
+            "current_hash": "67f10f680f9bae4a4bd82ed18d81a08282e2a40f",
+            "version": "0.4.x"
+        }
+    }
+}

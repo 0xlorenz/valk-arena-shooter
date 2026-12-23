@@ -1,0 +1,177 @@
+// Loaders for the baked art in assets/: `.mesh` (44-byte vertices + u32 indices) and `.tex` (BCn / float textures with mips and layers).
+
+use valk.fs
+use sdl
+use math
+use gltf
+
+/// Vertex of every world mesh; must match tools/art/export.py and shaders/mesh.vert.
++ struct WorldVertex {
+    + pos: math.Vec3 (.{})
+    + nx: i16 (0)
+    + ny: i16 (0)
+    + nz: i16 (0)
+    + wear: i16 (0)
+    + tx: i8 (0)
+    + ty: i8 (0)
+    + tz: i8 (0)
+    + ts: i8 (127)
+    + u: f32 (0)
+    + v: f32 (0)
+    + lu: u16 (0)
+    + lv: u16 (0)
+    + lr: u16 (0)     // light, half floats
+    + lg: u16 (0)
+    + lb: u16 (0)
+    + la: u16 (0x3C00)
+}
+
++ class GpuMesh {
+    + vb: sdl.GpuBuffer
+    + ib: sdl.GpuBuffer
+    + index_count: u32
+}
+
+fn u32_at(d: local &[u8], p: uint) u32 {
+    return d[p].to(u32) | (d[p + 1].to(u32) << 8) | (d[p + 2].to(u32) << 16) | (d[p + 3].to(u32) << 24)
+}
+
+fn read_asset(path: String, magic: String) String !sdl.SdlError {
+    let d = fs.read(path) ! throw .failed("Missing asset: " + path)
+    if d.length < 24 || d.range(0, 4) != magic : throw .failed("Not a " + magic + " file: " + path)
+    return d
+}
+
++ fn load_mesh(dev: sdl.GpuDevice, path: String) GpuMesh !sdl.SdlError {
+    let d = read_asset(path, "VMSH") !>
+    let vcount = u32_at(d, 4)
+    let icount = u32_at(d, 8)
+    let stride = u32_at(d, 12)
+    let vb_size = vcount * stride
+    let ib_size = icount * 4
+    if stride != size_of(WorldVertex).to(u32) || d.length != (16 + vb_size + ib_size).to(uint) : throw .failed("Bad mesh layout: " + path)
+    return upload_mesh_bytes(dev, d.view(16, (vb_size + ib_size).to(uint)), vb_size, ib_size) !>
+}
+
++ fn upload_mesh_bytes(dev: sdl.GpuDevice, data: local &[u8], vb_size: u32, ib_size: u32) GpuMesh !sdl.SdlError {
+    let vb = dev.create_buffer(sdl.GPU_BUFFERUSAGE_VERTEX, vb_size) !>
+    let ib = dev.create_buffer(sdl.GPU_BUFFERUSAGE_INDEX, ib_size) !>
+    let tb = dev.create_transfer_buffer(vb_size + ib_size) !>
+    defer tb.release()
+    tb.write_bytes(data, 0, false) !>
+    let cmd = dev.acquire_command_buffer() !>
+    let cp = cmd.begin_copy_pass() !>
+    cp.upload_to_buffer(
+        sdl.GpuTransferBufferLocation { transfer_buffer: tb.handle, offset: 0 },
+        sdl.GpuBufferRegion { buffer: vb.handle, offset: 0, size: vb_size }
+    )
+    cp.upload_to_buffer(
+        sdl.GpuTransferBufferLocation { transfer_buffer: tb.handle, offset: vb_size },
+        sdl.GpuBufferRegion { buffer: ib.handle, offset: 0, size: ib_size }
+    )
+    cp.end()
+    cmd.submit() !>
+    return GpuMesh { vb: vb, ib: ib, index_count: ib_size / 4 }
+}
+
+fn snorm(v: f32, scale: f32) f32 { return math.clampf(v, -1.0, 1.0) * scale }
+
+/// Packs glTF vertices (optional props) into the world layout.
++ fn pack_vertices(verts: Array[gltf.Vertex]) Array[WorldVertex] {
+    let out = Array[WorldVertex]{}
+    each verts as v {
+        out.append(WorldVertex {
+            pos: v.pos
+            nx: snorm(v.normal.x, 32767.0).to(i16), ny: snorm(v.normal.y, 32767.0).to(i16), nz: snorm(v.normal.z, 32767.0).to(i16)
+            tx: snorm(v.tangent.x, 127.0).to(i8), ty: snorm(v.tangent.y, 127.0).to(i8), tz: snorm(v.tangent.z, 127.0).to(i8)
+            ts: v.tangent.w < 0.0 ? -127 : 127
+            u: v.uv.x, v: v.uv.y
+        })
+    }
+    return out
+}
+
+/// Loads a `.tex`: 1 layer = 2D, 6 = cube, otherwise a volume when `volume` is set.
++ fn load_tex(dev: sdl.GpuDevice, path: String, volume: bool (false)) sdl.GpuTexture !sdl.SdlError {
+    let d = read_asset(path, "VTEX") !>
+    let format = u32_at(d, 4).to(i32)
+    let w = u32_at(d, 8)
+    let h = u32_at(d, 12)
+    let layers = u32_at(d, 16)
+    let levels = u32_at(d, 20)
+    let kind: i32 = volume ? sdl.GPU_TEXTURETYPE_3D : (layers == 6 ? sdl.GPU_TEXTURETYPE_CUBE : sdl.GPU_TEXTURETYPE_2D)
+    if !dev.supports_texture_format(format, kind, sdl.GPU_TEXTUREUSAGE_SAMPLER) : throw .failed("GPU does not support the format of " + path)
+    let tex = dev.create_texture(sdl.GpuTextureCreateInfo {
+        type: kind
+        format: format
+        usage: sdl.GPU_TEXTUREUSAGE_SAMPLER
+        width: w
+        height: h
+        layer_count_or_depth: layers
+        num_levels: levels
+    }) !>
+    let body = d.view(24, d.length - 24)
+    let tb = dev.create_transfer_buffer(body.length.to(u32)) !>
+    defer tb.release()
+    tb.write_bytes(body, 0, false) !>
+    let cmd = dev.acquire_command_buffer() !>
+    let cp = cmd.begin_copy_pass() !>
+    let offset: u32 = 0
+    let lv: u32 = 0
+    while lv < levels {
+        let lw = (w >> lv) > 0 ? w >> lv : 1
+        let lh = (h >> lv) > 0 ? h >> lv : 1
+        let size = sdl.gpu_calculate_texture_format_size(format, lw, lh, 1)
+        let la: u32 = 0
+        while la < layers {
+            if (offset + size).to(uint) > body.length {
+                cp.end()
+                cmd.submit() _
+                throw .failed("Truncated texture: " + path)
+            }
+            cp.upload_to_texture(
+                sdl.GpuTextureTransferInfo { transfer_buffer: tb.handle, offset: offset },
+                sdl.GpuTextureRegion { texture: tex.handle, mip_level: lv, layer: volume ? 0 : la, z: volume ? la : 0, w: lw, h: lh, d: 1 }
+            )
+            offset += size
+            la++
+        }
+        lv++
+    }
+    cp.end()
+    cmd.submit() !>
+    return tex
+}
+
+/// Glyph and sprite rectangles of the HUD atlas (textures/hud.tex, 1024 x 1024).
++ struct HudRect {
+    + x: f32 (0)
+    + y: f32 (0)
+    + w: f32 (0)
+    + h: f32 (0)
+    + advance: f32 (0)
+    + oy: f32 (0)
+    + ox: f32 (0)
+}
+
++ fn load_hud_rects(path: String) Array[HudRect] !sdl.SdlError {
+    let d = fs.read(path) ! throw .failed("Missing asset: " + path)
+    let out = Array[HudRect]{}
+    let n = d.length >= 4 ? u32_at(d, 0).to(uint) : 0
+    if d.length != 4 + n * 14 : throw .failed("Bad HUD atlas table: " + path)
+    let i: uint = 0
+    while i < n {
+        let v: [f32 x 7] = { 0... }
+        let k: uint = 0
+        while k < 7 {
+            let p = 4 + i * 14 + k * 2
+            let s = d[p].to(i32) | (d[p + 1].to(i32) << 8)
+            if s >= 32768 : s -= 65536
+            v[k] = s.to(f32)
+            k++
+        }
+        out.append(HudRect { x: v[0], y: v[1], w: v[2], h: v[3], advance: v[4], oy: v[5], ox: v[6] })
+        i++
+    }
+    return out
+}

@@ -1,0 +1,489 @@
+// Native glTF 2.0 (.glb) loader with automatic tangent calculation and valk-image decoding.
+
+use valk.fs
+use valk.json
+use image
+use math
+
++ union GltfError {
+    io(String)
+    invalid(String)
+
+    + get message: String {
+        return match this : String {
+            .io(m) => m
+            .invalid(m) => m
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}
+
+// GPU-ready PBR vertex (48 bytes, 16-byte aligned).
++ struct Vertex {
+    + pos: math.Vec3 (.{})
+    + normal: math.Vec3 (.{ x: 0, y: 1, z: 0 })
+    + uv: math.Vec2 (.{})
+    + tangent: math.Vec4 (.{ x: 1, y: 0, z: 0, w: 1 })
+}
+
++ class TextureImage {
+    + width: u32 (1)
+    + height: u32 (1)
+    + rgba: mut &[u8] ([u8]{ 255, 255, 255, 255 })
+}
+
++ class MaterialData {
+    + base_color: math.Vec4 (.{ x: 1, y: 1, z: 1, w: 1 })
+    + emissive: math.Vec3 (.{})
+    + metallic: f32 (0.0)
+    + roughness: f32 (0.5)
+    + emissive_strength: f32 (1.0)
+    + base_color_tex: i32 (-1)
+    + normal_tex: i32 (-1)
+    + mr_tex: i32 (-1)
+    + ao_tex: i32 (-1)
+    + emissive_tex: i32 (-1)
+    + double_sided: bool (false)
+}
+
++ class PrimitiveData {
+    + vertices: Array[Vertex] (.{})
+    + indices: Array[u32] (.{})
+    + material_index: i32 (-1)
+}
+
++ class SceneData {
+    + primitives: Array[PrimitiveData] (.{})
+    + materials: Array[MaterialData] (.{})
+    + textures: Array[TextureImage] (.{})
+}
+
+fn read_u16_le(buf: local &[u8], off: uint) u16 {
+    return buf[off].to(u16) | (buf[off + 1].to(u16) << 8)
+}
+
+fn read_u32_le(buf: local &[u8], off: uint) u32 {
+    return buf[off].to(u32) | (buf[off + 1].to(u32) << 8) | (buf[off + 2].to(u32) << 16) | (buf[off + 3].to(u32) << 24)
+}
+
+fn read_f32_le(buf: local &[u8], off: uint) f32 {
+    let bits = read_u32_le(buf, off)
+    return f32.from_bits(bits)
+}
+
+// Decodes PNG/JPEG/WebP bytes into tightly packed 4-channel RGBA via valk-image.
++ fn decode_rgba(raw: local &[u8]) TextureImage !GltfError {
+    let img = image.decode(raw) ! throw .invalid("Image decode failed: " + E.message)
+    let w = img.width
+    let h = img.height
+    let ch = img.channels
+    let count = w * h
+    let out = [u8]{ 255 x (count * 4) }
+    if ch == 4 {
+        return TextureImage { width: w.to(u32), height: h.to(u32), rgba: img.pixels }
+    } else if ch == 3 {
+        let i: uint = 0
+        while i < count {
+            out[i * 4 + 0] = img.pixels[i * 3 + 0]
+            out[i * 4 + 1] = img.pixels[i * 3 + 1]
+            out[i * 4 + 2] = img.pixels[i * 3 + 2]
+            out[i * 4 + 3] = 255
+            i++
+        }
+    } else if ch == 1 {
+        let i: uint = 0
+        while i < count {
+            let v = img.pixels[i]
+            out[i * 4 + 0] = v
+            out[i * 4 + 1] = v
+            out[i * 4 + 2] = v
+            out[i * 4 + 3] = 255
+            i++
+        }
+    }
+    return TextureImage { width: w.to(u32), height: h.to(u32), rgba: out }
+}
+
++ fn load_texture_file(path: String) TextureImage !GltfError {
+    let raw = fs.read(path) ! throw .io("Cannot read texture: " + path)
+    return decode_rgba(raw) !>
+}
+
+// Computes tangent-space basis (xyz + handedness w) for indexed triangles when TANGENT is absent.
++ fn compute_tangents(verts: Array[Vertex], indices: Array[u32]) {
+    let n = verts.length
+    if n == 0 || indices.length < 3 : return
+    let tan1 = Array[math.Vec3]{}
+    let tan2 = Array[math.Vec3]{}
+    let i: uint = 0
+    while i < n {
+        tan1.append(math.Vec3.zero())
+        tan2.append(math.Vec3.zero())
+        i++
+    }
+
+    let k: uint = 0
+    while k + 2 < indices.length {
+        let i0 = (indices.get(k) ! 0).to(uint)
+        let i1 = (indices.get(k + 1) ! 0).to(uint)
+        let i2 = (indices.get(k + 2) ! 0).to(uint)
+        if i0 >= n || i1 >= n || i2 >= n { k += 3; continue }
+        let v0 = verts.get(i0) ! { k += 3; continue }
+        let v1 = verts.get(i1) ! { k += 3; continue }
+        let v2 = verts.get(i2) ! { k += 3; continue }
+
+        let d1 = v1.pos.sub(v0.pos)
+        let d2 = v2.pos.sub(v0.pos)
+        let du1 = v1.uv.x - v0.uv.x
+        let dv1 = v1.uv.y - v0.uv.y
+        let du2 = v2.uv.x - v0.uv.x
+        let dv2 = v2.uv.y - v0.uv.y
+        let denom = du1 * dv2 - du2 * dv1
+        if math.absf(denom) > 0.0000001 {
+            let r = 1.0 / denom
+            let sdir = math.Vec3.new(
+                (dv2 * d1.x - dv1 * d2.x) * r,
+                (dv2 * d1.y - dv1 * d2.y) * r,
+                (dv2 * d1.z - dv1 * d2.z) * r
+            )
+            let tdir = math.Vec3.new(
+                (du1 * d2.x - du2 * d1.x) * r,
+                (du1 * d2.y - du2 * d1.y) * r,
+                (du1 * d2.z - du2 * d1.z) * r
+            )
+            tan1[i0] = (tan1.get(i0) ! math.Vec3.zero()).add(sdir)
+            tan1[i1] = (tan1.get(i1) ! math.Vec3.zero()).add(sdir)
+            tan1[i2] = (tan1.get(i2) ! math.Vec3.zero()).add(sdir)
+            tan2[i0] = (tan2.get(i0) ! math.Vec3.zero()).add(tdir)
+            tan2[i1] = (tan2.get(i1) ! math.Vec3.zero()).add(tdir)
+            tan2[i2] = (tan2.get(i2) ! math.Vec3.zero()).add(tdir)
+        }
+        k += 3
+    }
+
+    i = 0
+    while i < n {
+        let v = verts.get(i) ! { i++; continue }
+        let nrm = v.normal.normalized()
+        let t = tan1.get(i) ! math.Vec3.zero()
+        let b = tan2.get(i) ! math.Vec3.zero()
+        // Gram-Schmidt orthogonalize
+        let ortho = t.sub(nrm.scale(nrm.dot(t)))
+        if ortho.length_sq() < 0.00001 {
+            let fallback = math.absf(nrm.y) < 0.99 ? math.Vec3.new(0, 1, 0) : math.Vec3.new(1, 0, 0)
+            ortho = fallback.cross(nrm).normalized()
+        } else {
+            ortho = ortho.normalized()
+        }
+        let hand: f32 = nrm.cross(ortho).dot(b) < 0.0 ? -1.0 : 1.0
+        v.tangent = math.Vec4.from_vec3(ortho, hand)
+        verts[i] = v
+        i++
+    }
+}
+
+struct AccessorSlice {
+    offset: uint (0)
+    stride: uint (0)
+    count: uint (0)
+    component_type: int (0)
+}
+
+fn resolve_accessor(root: json.Value, acc_idx: int, default_stride: uint) AccessorSlice !GltfError {
+    let accs = root.get("accessors").array
+    let acc = accs.get(acc_idx.to(uint)) ! throw .invalid("Invalid accessor index")
+    let bv_idx = acc.get("bufferView").int
+    let bvs = root.get("bufferViews").array
+    let bv = bvs.get(bv_idx.to(uint)) ! throw .invalid("Invalid bufferView index")
+    let bv_off = (bv.get("byteOffset").int).to(uint)
+    let acc_off = (acc.get("byteOffset").int).to(uint)
+    let stride = (bv.get("byteStride").int).to(uint)
+    if stride == 0 : stride = default_stride
+    return .{
+        offset: bv_off + acc_off
+        stride: stride
+        count: (acc.get("count").int).to(uint)
+        component_type: acc.get("componentType").int
+    }
+}
+
+fn node_local_matrix(node: json.Value) math.Mat4 {
+    if node.has("matrix") {
+        let arr = node.get("matrix").array
+        if arr.length == 16 {
+            let m = math.Mat4.identity()
+            let i: uint = 0
+            while i < 16 {
+                m.m[i] = (arr.get(i) ! json.from(0.0)).float.to(f32)
+                i++
+            }
+            return m
+        }
+    }
+    let t = math.Vec3.zero()
+    if node.has("translation") {
+        let a = node.get("translation").array
+        if a.length >= 3 {
+            t = math.Vec3.new(
+                (a.get(0) ! json.from(0.0)).float.to(f32),
+                (a.get(1) ! json.from(0.0)).float.to(f32),
+                (a.get(2) ! json.from(0.0)).float.to(f32)
+            )
+        }
+    }
+    let q = math.Quat.identity()
+    if node.has("rotation") {
+        let a = node.get("rotation").array
+        if a.length >= 4 {
+            q = math.Quat {
+                x: (a.get(0) ! json.from(0.0)).float.to(f32)
+                y: (a.get(1) ! json.from(0.0)).float.to(f32)
+                z: (a.get(2) ! json.from(0.0)).float.to(f32)
+                w: (a.get(3) ! json.from(1.0)).float.to(f32)
+            }
+        }
+    }
+    let s = math.Vec3.one()
+    if node.has("scale") {
+        let a = node.get("scale").array
+        if a.length >= 3 {
+            s = math.Vec3.new(
+                (a.get(0) ! json.from(1.0)).float.to(f32),
+                (a.get(1) ! json.from(1.0)).float.to(f32),
+                (a.get(2) ! json.from(1.0)).float.to(f32)
+            )
+        }
+    }
+    return math.Mat4.trs(t, q, s)
+}
+
+fn parse_mesh_primitives(root: json.Value, bin: local &[u8], mesh_idx: uint, world_xf: math.Mat4, out: Array[PrimitiveData]) !GltfError {
+    let meshes = root.get("meshes").array
+    let mesh = meshes.get(mesh_idx) ! throw .invalid("Invalid mesh index")
+    let prims = mesh.get("primitives").array
+    each prims as prim {
+        let attrs = prim.get("attributes")
+        if !attrs.has("POSITION") : continue
+        let pos_acc = resolve_accessor(root, attrs.get("POSITION").int, 12) !>
+        let count = pos_acc.count
+
+        let has_norm = attrs.has("NORMAL")
+        let norm_acc = has_norm ? (resolve_accessor(root, attrs.get("NORMAL").int, 12) !>) : AccessorSlice {}
+        let has_uv = attrs.has("TEXCOORD_0")
+        let uv_acc = has_uv ? (resolve_accessor(root, attrs.get("TEXCOORD_0").int, 8) !>) : AccessorSlice {}
+        let has_tan = attrs.has("TANGENT")
+        let tan_acc = has_tan ? (resolve_accessor(root, attrs.get("TANGENT").int, 16) !>) : AccessorSlice {}
+
+        let verts = Array[Vertex]{}
+        let i: uint = 0
+        while i < count {
+            let po = pos_acc.offset + i * pos_acc.stride
+            let p = math.Vec3.new(read_f32_le(bin, po), read_f32_le(bin, po + 4), read_f32_le(bin, po + 8))
+            p = world_xf.transform_point(p)
+
+            let n = math.Vec3.up()
+            if has_norm {
+                let no = norm_acc.offset + i * norm_acc.stride
+                n = math.Vec3.new(read_f32_le(bin, no), read_f32_le(bin, no + 4), read_f32_le(bin, no + 8))
+                n = world_xf.transform_dir(n).normalized()
+            }
+
+            let uv = math.Vec2.new(0, 0)
+            if has_uv {
+                let uo = uv_acc.offset + i * uv_acc.stride
+                uv = math.Vec2.new(read_f32_le(bin, uo), read_f32_le(bin, uo + 4))
+            }
+
+            let tan = math.Vec4.new(1, 0, 0, 1)
+            if has_tan {
+                let to = tan_acc.offset + i * tan_acc.stride
+                let td = math.Vec3.new(read_f32_le(bin, to), read_f32_le(bin, to + 4), read_f32_le(bin, to + 8))
+                let tw = read_f32_le(bin, to + 12)
+                tan = math.Vec4.from_vec3(world_xf.transform_dir(td).normalized(), tw)
+            }
+            verts.append(Vertex { pos: p, normal: n, uv: uv, tangent: tan })
+            i++
+        }
+
+        let indices = Array[u32]{}
+        if prim.has("indices") {
+            let idx_acc = resolve_accessor(root, prim.get("indices").int, 0) !>
+            let comp = idx_acc.component_type
+            let elem_stride: uint = comp == 5123 ? 2 : (comp == 5125 ? 4 : 1)
+            let stride = idx_acc.stride > 0 ? idx_acc.stride : elem_stride
+            let k: uint = 0
+            while k < idx_acc.count {
+                let io = idx_acc.offset + k * stride
+                let val: u32 = comp == 5123 ? read_u16_le(bin, io).to(u32)
+                    : (comp == 5125 ? read_u32_le(bin, io) : bin[io].to(u32))
+                indices.append(val)
+                k++
+            }
+        } else {
+            let k: uint = 0
+            while k < count {
+                indices.append(k.to(u32))
+                k++
+            }
+        }
+
+        if !has_tan {
+            compute_tangents(verts, indices)
+        }
+
+        let mat_idx: i32 = prim.has("material") ? prim.get("material").int.to(i32) : -1
+        out.append(PrimitiveData { vertices: verts, indices: indices, material_index: mat_idx })
+    }
+}
+
+fn traverse_node(root: json.Value, bin: local &[u8], node_idx: uint, parent_xf: math.Mat4, out: Array[PrimitiveData]) !GltfError {
+    let nodes = root.get("nodes").array
+    let node = nodes.get(node_idx) ! return
+    let world_xf = parent_xf.mul(node_local_matrix(node))
+    if node.has("mesh") {
+        parse_mesh_primitives(root, bin, node.get("mesh").int.to(uint), world_xf, out) !>
+    }
+    if node.has("children") {
+        each node.get("children").array as child {
+            traverse_node(root, bin, child.int.to(uint), world_xf, out) !>
+        }
+    }
+}
+
+/// Loads a binary glTF 2.0 (`.glb`) from raw bytes.
++ fn load_glb_bytes(raw: local &[u8]) SceneData !GltfError {
+    if raw.length < 20 : throw .invalid("GLB file too small")
+    let magic = read_u32_le(raw, 0)
+    if magic != 0x46546C67 : throw .invalid("Invalid GLB magic (expected 'glTF')")
+    let version = read_u32_le(raw, 4)
+    if version != 2 : throw .invalid("Unsupported glTF version")
+
+    let off: uint = 12
+    let json_slice: local &[u8] = .{}
+    let bin_slice: local &[u8] = .{}
+    while off + 8 <= raw.length {
+        let chunk_len = read_u32_le(raw, off).to(uint)
+        let chunk_type = read_u32_le(raw, off + 4)
+        off += 8
+        if off + chunk_len > raw.length : throw .invalid("Truncated GLB chunk")
+        if chunk_type == 0x4E4F534A {
+            json_slice = raw[off .. off + chunk_len]
+        } else if chunk_type == 0x004E4942 {
+            bin_slice = raw[off .. off + chunk_len]
+        }
+        off += chunk_len
+    }
+    if json_slice.length == 0 : throw .invalid("GLB missing JSON chunk")
+
+    let root = json.decode(json_slice) ! throw .invalid("Invalid glTF JSON")
+    let scene = SceneData {}
+
+    // Decode embedded images
+    if root.has("images") {
+        let bvs = root.get("bufferViews").array
+        each root.get("images").array as img_obj {
+            if img_obj.has("bufferView") {
+                let bv = bvs.get(img_obj.get("bufferView").int.to(uint)) ! continue
+                let bo = (bv.get("byteOffset").int).to(uint)
+                let bl = (bv.get("byteLength").int).to(uint)
+                if bo + bl <= bin_slice.length {
+                    let tex = decode_rgba(bin_slice[bo .. bo + bl]) !>
+                    scene.textures.append(tex)
+                }
+            }
+        }
+    }
+
+    // Parse textures -> source image map
+    let tex_to_img = Array[i32]{}
+    if root.has("textures") {
+        each root.get("textures").array as t {
+            tex_to_img.append(t.has("source") ? t.get("source").int.to(i32) : -1)
+        }
+    }
+
+    // Parse PBR materials
+    if root.has("materials") {
+        each root.get("materials").array as m {
+            let mat = MaterialData {}
+            if m.has("doubleSided") : mat.double_sided = m.get("doubleSided").bool
+            if m.has("pbrMetallicRoughness") {
+                let pbr = m.get("pbrMetallicRoughness")
+                if pbr.has("baseColorFactor") {
+                    let f = pbr.get("baseColorFactor").array
+                    if f.length >= 4 {
+                        mat.base_color = math.Vec4.new(
+                            (f.get(0) ! json.from(1.0)).float.to(f32),
+                            (f.get(1) ! json.from(1.0)).float.to(f32),
+                            (f.get(2) ! json.from(1.0)).float.to(f32),
+                            (f.get(3) ! json.from(1.0)).float.to(f32)
+                        )
+                    }
+                }
+                if pbr.has("metallicFactor") : mat.metallic = pbr.get("metallicFactor").float.to(f32)
+                if pbr.has("roughnessFactor") : mat.roughness = pbr.get("roughnessFactor").float.to(f32)
+                if pbr.has("baseColorTexture") {
+                    let ti = pbr.get("baseColorTexture").get("index").int.to(uint)
+                    mat.base_color_tex = tex_to_img.get(ti) ! -1
+                }
+                if pbr.has("metallicRoughnessTexture") {
+                    let ti = pbr.get("metallicRoughnessTexture").get("index").int.to(uint)
+                    mat.mr_tex = tex_to_img.get(ti) ! -1
+                }
+            }
+            if m.has("normalTexture") {
+                let ti = m.get("normalTexture").get("index").int.to(uint)
+                mat.normal_tex = tex_to_img.get(ti) ! -1
+            }
+            if m.has("occlusionTexture") {
+                let ti = m.get("occlusionTexture").get("index").int.to(uint)
+                mat.ao_tex = tex_to_img.get(ti) ! -1
+            }
+            if m.has("emissiveTexture") {
+                let ti = m.get("emissiveTexture").get("index").int.to(uint)
+                mat.emissive_tex = tex_to_img.get(ti) ! -1
+            }
+            if m.has("emissiveFactor") {
+                let ef = m.get("emissiveFactor").array
+                if ef.length >= 3 {
+                    mat.emissive = math.Vec3.new(
+                        (ef.get(0) ! json.from(0.0)).float.to(f32),
+                        (ef.get(1) ! json.from(0.0)).float.to(f32),
+                        (ef.get(2) ! json.from(0.0)).float.to(f32)
+                    )
+                }
+            }
+            scene.materials.append(mat)
+        }
+    }
+
+    // Traverse default scene hierarchy (or all meshes if no scene graph)
+    if root.has("scenes") && root.has("nodes") {
+        let scenes = root.get("scenes").array
+        let def_idx: uint = root.has("scene") ? root.get("scene").int.to(uint) : 0
+        let sc = scenes.get(def_idx) ! throw .invalid("Invalid scene index")
+        if sc.has("nodes") {
+            each sc.get("nodes").array as ni {
+                traverse_node(root, bin_slice, ni.int.to(uint), math.Mat4.identity(), scene.primitives) !>
+            }
+        }
+    } else if root.has("meshes") {
+        let mlen = root.get("meshes").array.length
+        let mi: uint = 0
+        while mi < mlen {
+            parse_mesh_primitives(root, bin_slice, mi, math.Mat4.identity(), scene.primitives) !>
+            mi++
+        }
+    }
+
+    return scene
+}
+
+/// Loads a binary glTF 2.0 (`.glb`) file from disk.
++ fn load_glb(path: String) SceneData !GltfError {
+    let raw = fs.read(path) ! throw .io("Cannot read GLB file: " + path)
+    return load_glb_bytes(raw) !>
+}
