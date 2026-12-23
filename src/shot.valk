@@ -1,5 +1,5 @@
 // Headless screenshots for comparing the game with the concept art:
-//   SDL_VIDEODRIVER=offscreen ./valk-3d-game --shot out.tga --pose x,y,z,yaw,pitch --weapon 1 --fire s40,p12 --frames 90
+//   SDL_VIDEODRIVER=offscreen ./valk-arena-shooter --shot out.tga --pose x,y,z,yaw,pitch --weapon 1 --fire s40,p12 --frames 90
 // --bot x,y,z,yaw,pitch,speed,weapon freezes the bot there (running in place with a speed); --kill n breaks it apart n frames before the capture.
 // --fire lists shots as p(rimary) or s(econdary) plus how many frames before the capture they happen.
 

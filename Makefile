@@ -30,13 +30,13 @@ $(SPV_DIR)/%.comp.spv: $(SHADER_DIR)/%.comp | $(SPV_DIR)
 	$(GLSLC) --target-env=vulkan1.1 -O $< -o $@
 
 build: shaders
-	$(VALK) build ./src -o ./valk-3d-game --release-fast
+	$(VALK) build ./src -o ./valk-arena-shooter --release-fast
 
 release: shaders
-	$(VALK) build ./src --release -o ./valk-3d-game
+	$(VALK) build ./src --release -o ./valk-arena-shooter
 
 run: build
-	./valk-3d-game
+	./valk-arena-shooter
 
 # The long bot matches run side by side with everything else
 test: shaders
@@ -55,4 +55,4 @@ lint:
 	$(VALK) check ./src --deny-warnings
 
 clean:
-	rm -rf ./valk-3d-game ./debug $(SPV_DIR)
+	rm -rf ./valk-arena-shooter ./debug $(SPV_DIR)

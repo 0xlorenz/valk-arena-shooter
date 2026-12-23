@@ -12,12 +12,13 @@ A fast 1v1 arena shooter in the style of the classic arena games, written in [Va
 
 You need:
 
-- [Valk](https://valk-lang.dev) 0.12
+- `vman`, the package manager of [Valk](https://valk-lang.dev); it installs the right Valk version for you
 - `glslc` (from shaderc) to compile the shaders
 - SDL3
 - a graphics card with Vulkan support
 
 ```sh
+vman use         # install/switch to correct valk version
 vman install     # fetch the packages
 make run         # compile shaders, build and start
 ```
